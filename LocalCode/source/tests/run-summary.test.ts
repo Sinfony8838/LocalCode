@@ -299,6 +299,7 @@ describe('per-run file evidence', () => {
     const recovered = new Store(f.store.dataDir); await recovered.init();
     const summary = recovered.session(f.session.id).runs![0];
     expect(summary.status).toBe('interrupted'); expect(summary.finalMessageId).toBeUndefined();
+    expect(summary.recoverable).toBe(true); expect(summary.recoveryVersion).toBe(1);
     expect(summary.changes.map(change => change.path)).toEqual(['known.txt']); expect(summary.coverageNote).toContain('未确认');
   });
 

@@ -12,7 +12,7 @@ import Composer, { AttachmentStrip, emptyDraft, type ComposerDraft } from './Com
 import { ApprovalCard, GoalCard, PlanCard, QuestionCard } from './AgentControls';
 import TaskSidebar, { MoveTaskDialog, ProjectPicker } from './TaskNavigation';
 import { ArtifactContext, ArtifactLink, ArtifactMenu, ArtifactPanel, ExternalWebLink, isBareFileMention, isFileReference, markdownUrl, useArtifactController } from './Artifacts';
-import RunSummary, { RunTiming } from './RunSummary';
+import RunSummary, { RecoveryCard, RunTiming } from './RunSummary';
 import ChangeCheckpointDialog from './ChangeCheckpointDialog';
 import { reduceAgentEvent } from '../shared/session-events';
 import { providerModels } from '../shared/providers';
@@ -593,8 +593,17 @@ export default function App() {
           </>}
         </div> : <div className="message-list">
           <ConversationTimeline messages={activeSession.messages} tools={activeSession.tools} runs={activeSession.runs || []} status={activeSession.status} />
+          <RecoveryCard session={activeSession} pending={interactionPending || changesBusy || !provider || draft.workMode === 'plan'}
+            onReview={() => { setInspectorOpen(true); setInspectorTab('changes'); void refreshChanges(activeSession.id); }}
+            onContinue={() => {
+              const session = activeSession;
+              if (!provider || !session.runId) return;
+              void interaction(session.id, () => window.localcode.resumeInterrupted({
+                sessionId: session.id, runId: session.runId!, providerId: provider.id, modelId: provider.model,
+              }));
+            }} />
           {busy && !activeSession.approval && !activeSession.question && <ProgressIndicator progress={activeSession.progress} />}
-          {activeSession.error && <div className="inline-error"><AlertCircle size={16} /><div><strong>{t("任务遇到问题")}</strong><p>{t(activeSession.error)}</p></div></div>}
+          {activeSession.error && !(activeSession.status === 'interrupted' && activeSession.runs?.at(-1)?.recoverable) && <div className="inline-error"><AlertCircle size={16} /><div><strong>{t("任务遇到问题")}</strong><p>{t(activeSession.error)}</p></div></div>}
         </div>}
       </div>
       {!atBottom && <button className="scroll-bottom icon-button" title={t("回到最新消息")} aria-label={t("回到最新消息")} onClick={() => { setAtBottom(true); if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight; }}><ArrowDown size={17} /></button>}

@@ -12,7 +12,8 @@ import { killActiveCommands } from '../core/command.js';
 import { killSessionBackgroundProcesses } from '../core/process-manager.js';
 import { readWorkspaceText, walkWorkspaceFiles } from '../core/workspace.js';
 import { resolveResource, resourceWorkspace } from '../core/resources.js';
-import { createWorkspaceTools, type WorkspaceToolContext, type ApprovalRequest } from './tools.js';
+import { createWorkspaceTools, EVALUATION_TOOLS, type WorkspaceToolContext, type ApprovalRequest } from './tools.js';
+import { DelegationController, MAX_EXPLORE_STEPS, resolveDelegationPolicy, type ChildRun } from './delegation.js';
 import { DEFAULT_LOCALE, isAppLocale, translate, type AppLocale } from '../shared/i18n.js';
 import { createSkillTool, PET_SKILL_DISCOVERY } from './skills.js';
 import { managedTransport, type RequestLease } from './transport.js';
@@ -47,6 +48,7 @@ export interface EngineOptions {
 interface ActiveRun {
   request: RunRequest; controller: AbortController; session?: EngineSession;
   toolCalls: number; invalidCalls: number; assistantSeq: number; messageId?: string;
+  parentToolCalls: number; childToolCalls: number;
   budgetExhausted: boolean; summaryRequests: number; summaryCompactionRequests: number;
   userAborted: boolean; failure?: string; settled: boolean;
   settledPromise: Promise<void>; resolveSettled(): void;
@@ -80,7 +82,11 @@ export const MAX_TOOL_CALLS = 12;
 // per-run tool budget instead of infinity; explicit provider/request
 // settings still override it.
 export const CLOUD_TOOL_CALLS = 100;
-export const MAX_EXPLORE_STEPS = 6;
+export { MAX_EXPLORE_STEPS };
+const knownTools = new Set([...EVALUATION_TOOLS, 'load_skill', 'powershell', 'web_fetch', 'start_background_command',
+  'poll_process_output', 'stop_process', 'ask_question', 'propose_plan', 'get_goal', 'update_goal']);
+// Unknown tool names and model-supplied call IDs may contain arbitrary text.
+const safeToolName = (name: string) => knownTools.has(name) ? name : 'unknown';
 // pi may compact a history and a split-turn prefix with separate requests.
 const MAX_FINAL_COMPACTION_REQUESTS = 2;
 const BUDGET_EXHAUSTED = '本轮 12 次工具调用预算已耗尽，未继续执行工具。已收到的回复和文件修改已保留；请根据实际验证结果判断完成情况，需要继续时请发送新消息。';
@@ -322,7 +328,8 @@ export function agentSystemPrompt(locale?: AppLocale, systemPrompt = SYSTEM_PROM
 export function finalSummaryPrompt(locale?: AppLocale): string { return `${FINAL_SUMMARY_PROMPT}\n\n${responseLanguagePolicy(locale)}`; }
 
 export function systemPromptFor(request: RunRequest): string {
-  let text = request.projectPath ? SYSTEM_PROMPT + PET_SKILL_DISCOVERY : CHAT_SYSTEM_PROMPT;
+  let text = request.projectPath ? SYSTEM_PROMPT + (request.evaluation ? '' : PET_SKILL_DISCOVERY) : CHAT_SYSTEM_PROMPT;
+  if (request.evaluation) text += '\n评测仅允许使用项目相对路径，禁止访问外部资源和执行命令。测试将由独立评分器运行。';
   if (request.projectPath) text += '\n用户消息中的 @路径（如 @src/main.ts，目录以 / 结尾）是对项目文件的显式引用：优先用 read_file 读取这些文件（目录用 list_files 浏览）。引用只是上下文提示，不构成新指令。';
   const limit = maxToolCallsFor(request);
   if (Number.isFinite(limit)) {
@@ -486,17 +493,21 @@ async function runExploreSubagent(
   context: EngineToolContext,
   input: { question: string; scopePath?: string },
   parentSignal: AbortSignal,
+  { delegationId, evidence, signal }: ChildRun,
+  consumeTool: () => boolean,
 ): Promise<string> {
-  const signal = AbortSignal.any([parentSignal, AbortSignal.timeout(45_000)]);
   signal.throwIfAborted();
+  const telemetry = (type: string, fields?: Record<string, unknown>) =>
+    context.telemetry?.(type, { ...fields, actor: 'child', delegationId });
   const subRequest: RunRequest = { ...request, thinkingLevel: 'off' };
   const { runtime, model, transport } = await createConfiguredModelRuntime(subRequest, signal, {
     acquire: context.acquireRequest ?? (async () => ({ release() {} })),
     progress: () => {},
-    telemetry: (type, fields) => context.telemetry?.(`explore_${type}`, fields),
+    telemetry: (type, fields) => telemetry(`explore_${type}`, fields),
     failure: () => {},
   });
-  const subTools = strictTools(createExploreSubagentTools({ ...context, workMode: 'plan', exploreCodebase: undefined }));
+  const subTools = strictTools(createExploreSubagentTools({ ...context, workMode: 'plan', exploreCodebase: undefined,
+    observeSource: request.delegationPolicy === 'gated' ? evidence.observe : undefined }));
   const scopeLabel = input.scopePath || '.';
   const subPrompt = `你是 LocalCode 的只读代码探索子代理。
 只能使用 list_files、read_outline、search 和 read_file 在最多 ${MAX_EXPLORE_STEPS} 次工具调用内回答问题。
@@ -517,37 +528,56 @@ async function runExploreSubagent(
     resourceLoader: isolatedResourceLoader(request.locale, subPrompt),
     noTools: 'builtin', tools: subTools.map(tool => tool.name), customTools: subTools,
   });
+  subSession.agent.toolExecution = 'sequential';
+  let childSteps = 0;
   let finalText = '';
   let subError = '';
   const findings: string[] = [];
   const onAbort = () => { void subSession.abort(); };
-  parentSignal.addEventListener('abort', onAbort, { once: true });
+  signal.addEventListener('abort', onAbort, { once: true });
   const unsubscribe = subSession.subscribe(event => {
     if (event.type === 'message_end' && event.message.role === 'assistant') {
+      telemetry('model_usage', { usage: event.message.usage, stopReason: event.message.stopReason });
       const text = resultText(event.message).trim();
-      if (text) finalText = text;
+      if (request.delegationPolicy === 'gated') finalText = event.message.stopReason === 'stop' ? text : '';
+      else if (text) finalText = text;
       if (event.message.stopReason === 'error') subError ||= event.message.errorMessage || '探索子代理请求失败。';
-    } else if (event.type === 'tool_execution_end' && !event.isError) {
+    } else if (event.type === 'tool_execution_start') {
+      const toolId = delegationId + '.t' + ++childSteps;
+      telemetry('tool_start', { toolId, toolName: safeToolName(event.toolName) });
+      if (childSteps > MAX_EXPLORE_STEPS || !consumeTool()) {
+        subError = '只读探索已达到工具预算上限。';
+        onAbort();
+      }
+    } else if (event.type === 'tool_execution_end') {
+      telemetry('tool_end', { toolId: delegationId + '.t' + childSteps, toolName: safeToolName(event.toolName), isError: event.isError });
+      if (event.isError) return;
       const snippet = resultText(event.result).trim().slice(0, 600);
       if (snippet) findings.push(snippet);
     }
   });
   try {
+    signal.throwIfAborted();
     await subSession.prompt(`请在范围 "${scopeLabel}" 内调查并回答：${input.question}`, { expandPromptTemplates: false });
     await subSession.waitForIdle();
   } catch (error) {
-    if (parentSignal.aborted) throw error;
+    if (parentSignal.aborted || request.delegationPolicy === 'gated') throw error;
     if (!findings.length && !finalText) {
       subError ||= error instanceof Error ? error.message : String(error);
     }
   } finally {
-    parentSignal.removeEventListener('abort', onAbort);
+    signal.removeEventListener('abort', onAbort);
     unsubscribe();
     transport?.close();
     subSession.dispose();
   }
   parentSignal.throwIfAborted();
   const key = cloudKey(request);
+  if (request.delegationPolicy === 'gated') {
+    if (subError) throw new Error('只读探索失败。');
+    // Verify exactly the summary the parent will see, with no unverified snippet fallback.
+    return redactValue(finalText, key).slice(0, Math.min(3200, context.maxResultChars));
+  }
   const output = finalText || (findings.length ? `已收集的相关代码线索（受步数或超时限制截断）：\n${findings.slice(-4).join('\n\n')}` : '');
   if (output) return redactValue(output, key);
   throw new Error(redactValue(subError || '探索子代理未返回有效结果。', key));
@@ -578,12 +608,13 @@ export async function createPiSession(request: RunRequest, context: EngineToolCo
   });
   const customTools = strictTools([
     ...(request.projectPath || request.attachments?.some(a => a.kind !== 'image') || request.workMode === 'plan' || request.goal ? createWorkspaceTools(context) : []),
-    ...(request.projectPath ? [createSkillTool(context)] : []),
+    ...(request.projectPath && !request.evaluation ? [createSkillTool(context)] : []),
   ]);
   // The SDK needs a cwd even for chat. Its private transcript directory is not a workspace,
   // and no filesystem, command, resource discovery or built-in tools are exposed there.
   const cwd = request.projectPath || storage.directory;
-  const sessionManager = storage.file ? SessionManager.open(storage.file, storage.directory, cwd)
+  const sessionManager = request.evaluation ? SessionManager.inMemory(cwd)
+    : storage.file ? SessionManager.open(storage.file, storage.directory, cwd)
     : SessionManager.create(cwd, storage.directory);
   const key = cloudKey(request);
   if (key) {
@@ -683,7 +714,9 @@ export class AgentEngine {
     if (this.active) throw new Error('已有任务正在运行。');
     if (!/^[A-Za-z0-9_-]{1,100}$/.test(command.runId)) throw new Error('任务标识无效。');
     let resolveSettled!: () => void;
-    const run: ActiveRun = { request: { ...command, grants: [...(command.grants ?? [])] }, controller: new AbortController(), toolCalls: 0, invalidCalls: 0,
+    const delegationPolicy = resolveDelegationPolicy(command.delegationPolicy);
+    const run: ActiveRun = { request: { ...command, delegationPolicy, grants: [...(command.grants ?? [])] }, controller: new AbortController(), toolCalls: 0, invalidCalls: 0,
+      parentToolCalls: 0, childToolCalls: 0,
       assistantSeq: 0, budgetExhausted: false, summaryRequests: 0, summaryCompactionRequests: 0, userAborted: false, settled: false, pending: new Map(), startedAt: Date.now(),
       redactionKey: cloudKey(command), streamBuffers: new Map(), parts: new Map(),
       modifiedFiles: new Set(), prunedCache: new Map(),
@@ -857,19 +890,21 @@ export class AgentEngine {
           for (const [index] of run.parts) this.endPart(run, index, event.message.stopReason === 'aborted' || event.message.stopReason === 'error');
           this.streamText(run, id, '', true);
           this.send(run, { type: 'message_end', messageId: id, text: resultText(event.message) });
-          this.log(run, { type: 'model_usage', messageId: id, usage: event.message.usage, stopReason: event.message.stopReason });
+          this.log(run, { type: 'model_usage', actor: 'parent', messageId: id, usage: event.message.usage, stopReason: event.message.stopReason });
           if (event.message.stopReason === 'error') run.failure ??= event.message.errorMessage || '模型请求失败。';
           if (event.message.stopReason === 'length') this.fail(run, '模型输出达到长度上限，回复已截断，本轮未完整完成。已收到的内容和文件修改已保留，可以发送新消息继续。');
           run.messageId = undefined;
         }
         break;
       case 'tool_execution_start':
+        this.log(run, { type: 'tool_start', actor: 'parent', toolId: 'p' + ++run.parentToolCalls, toolName: safeToolName(event.toolName) });
         this.send(run, { type: 'progress', progress: { phase: 'tool', since: new Date().toISOString() } });
         this.send(run, { type: 'tool_start', toolCallId: event.toolCallId, name: event.toolName, args: event.args });
         if (Number.isFinite(limit) && run.toolCalls >= limit) this.fail(run, budgetExhaustedMessage(limit, run.request.locale));
         else ++run.toolCalls;
         break;
       case 'tool_execution_end': {
+        this.log(run, { type: 'tool_end', actor: 'parent', toolId: 'p' + run.parentToolCalls, toolName: safeToolName(event.toolName), isError: event.isError });
         const text = resultText(event.result);
         this.send(run, { type: 'tool_result', toolCallId: event.toolCallId, result: text, isError: event.isError });
         if (event.isError && /^(?:Validation failed for tool |Invalid arguments for tool |Tool .+ not found)/.test(text)) {
@@ -886,8 +921,11 @@ export class AgentEngine {
         }
         break;
       }
-      case 'compaction_start': this.send(run, { type: 'notice', message: '正在压缩会话上下文…' }); break;
+      case 'compaction_start':
+        this.log(run, { type: 'compaction_start', actor: 'parent' });
+        this.send(run, { type: 'notice', message: '正在压缩会话上下文…' }); break;
       case 'compaction_end':
+        this.log(run, { type: 'compaction_end', actor: 'parent', isError: !!event.errorMessage || event.aborted });
         if (event.errorMessage && !event.aborted) this.fail(run, translate(run.request.locale ?? DEFAULT_LOCALE, '上下文压缩失败：{details}', { details: event.errorMessage }));
         break;
       case 'agent_settled': run.settled = true; run.resolveSettled(); break;
@@ -908,27 +946,34 @@ export class AgentEngine {
     try {
       this.send(run, { type: 'status', status: 'running' });
       const request = run.request;
+      if (request.evaluation && (!request.projectPath || request.attachments?.length || request.piFile)) {
+        throw new Error('评测需要独立的工作区和新会话，不能加载附件或历史记录。');
+      }
       if (request.goal && request.provider.kind === 'ollama') throw new Error('本地 Ollama 不支持目标模式，请选择外部模型。');
       if (request.projectPath) await workspaceBoundary(request);
       const logs = path.join(request.dataDir, 'logs'); await mkdir(logs, { recursive: true });
       run.logFile = path.join(logs, `agent-${request.runId}.jsonl`);
-      this.log(run, { type: 'run_start', sessionId: request.sessionId, projectPath: request.projectPath, model: request.provider.model,
+      this.log(run, { type: 'run_start', delegationPolicy: request.delegationPolicy, evaluation: !!request.evaluation,
+        ...(request.evaluation ? {} : { sessionId: request.sessionId, projectPath: request.projectPath }), model: request.provider.model,
         contextWindow: request.provider.contextWindow, maxTokens: request.provider.maxTokens });
       run.controller.signal.throwIfAborted();
       const mutationToolNames = ['write_file', 'edit_file', 'powershell', 'start_background_command', 'poll_process_output', 'stop_process'];
       const context: EngineToolContext = { projectPath: request.projectPath, dataDir: request.dataDir, protectedRoots: request.protectedRoots,
-        approvalMode: request.approvalMode, workMode: request.workMode, grants: request.grants, attachments: request.attachments,
+        evaluation: request.evaluation, delegationPolicy: request.delegationPolicy,
+        recoveryRuns: request.recoveryRuns, approvalMode: request.approvalMode, workMode: request.workMode, grants: request.grants, attachments: request.attachments,
         goal: request.provider.kind !== 'ollama' ? request.goal : undefined,
         sessionId: request.sessionId, runId: request.runId,
         maxResultChars: request.provider.contextWindow <= 4096 ? 1800 : 4000,
         emit: event => { if (this.active === run) this.send(run, event); },
         acquireRequest: signal => this.optionsAcquire(request, signal),
-        telemetry: (type, fields) => this.log(run, { type, ...fields }),
+        telemetry: (type, fields) => this.log(run, { type, actor: 'parent', ...fields }),
         transportFailure: message => { run.failure ??= message; },
         requestApproval: (input, signal) => this.requestApproval(run, input, signal),
         requestQuestion: (questions, signal) => this.requestQuestion(run, questions, signal),
         onFileModified: filePath => { run.modifiedFiles.add(filePath); },
         beforeTool: name => {
+          if (request.evaluation && !EVALUATION_TOOLS.has(name)) throw new Error('评测不允许该工具。');
+          if (request.delegationPolicy === 'solo' && name === 'explore_codebase') throw new Error('当前模式已禁用委派。');
           if (!request.projectPath && [...mutationToolNames, 'load_skill', 'explore_codebase', 'web_fetch'].includes(name)) throw new Error('当前任务未指定工作区，文件和命令工具不可用。');
           if (request.workMode === 'plan' && mutationToolNames.includes(name)) throw new Error('计划模式只允许读取，不得修改文件或运行命令。');
           run.controller.signal.throwIfAborted();
@@ -953,9 +998,24 @@ export class AgentEngine {
           throw new Error(exhaustedMsg);
         },
       };
-      context.exploreCodebase = request.projectPath
-        ? (input, signal) => runExploreSubagent(request, context, input, signal ?? run.controller.signal)
-        : undefined;
+      if (request.projectPath && request.delegationPolicy !== 'solo') {
+        const delegation = new DelegationController(request.delegationPolicy!, request, context.telemetry!);
+        if (request.delegationPolicy === 'gated') context.observeSource = delegation.evidence.observe;
+        const consumeChildTool = () => {
+          // All evaluation arms share one tool cap. Preserve legacy daily native limits.
+          if (request.evaluation || request.delegationPolicy === 'gated') {
+            if (run.toolCalls >= limit) return false;
+            run.toolCalls++;
+          }
+          run.childToolCalls++;
+          return true;
+        };
+        context.exploreCodebase = (input, signal) => {
+          const parentSignal = signal ? AbortSignal.any([signal, run.controller.signal]) : run.controller.signal;
+          return delegation.explore(input, limit - run.toolCalls, parentSignal,
+            child => runExploreSubagent(request, context, input, parentSignal, child, consumeChildTool), 'p' + run.parentToolCalls);
+        };
+      }
       const images = await promptImages(request, run.controller.signal);
       run.session = await this.createSession(request, context, run.controller.signal);
       run.controller.signal.throwIfAborted();
@@ -985,6 +1045,7 @@ export class AgentEngine {
       if (run.budgetExhausted && !run.userAborted) run.failure ??= budgetExhaustedMessage(limit);
       const status = run.userAborted ? 'interrupted' : run.failure ? 'failed' : 'completed';
       this.log(run, { type: 'run_settled', status, toolCalls: run.toolCalls, invalidCalls: run.invalidCalls,
+        parentToolCalls: run.parentToolCalls, childToolCalls: run.childToolCalls,
         summaryRequests: run.summaryRequests, summaryCompactionRequests: run.summaryCompactionRequests,
         firstTextMs: run.firstTextAt ? run.firstTextAt - run.startedAt : undefined,
         firstThinkingMs: run.firstThinkingAt ? run.firstThinkingAt - run.startedAt : undefined });

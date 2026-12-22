@@ -2,7 +2,7 @@ import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { workspaceBoundary, privateStoragePath, pathKey, isWorkspaceAccessError, WorkspaceAccessError, type WorkspaceContext } from './workspace-context.js';
-import type { ChangeCheckpointPreview, ChangeView, FileEntry, FileView } from '../shared/contracts.js';
+import type { ChangeCheckpointPreview, ChangeView, FileEntry, FileView, ToolRecord } from '../shared/contracts.js';
 
 export const MAX_FILE_BYTES = 2 * 1024 * 1024;
 export const MAX_CHECKPOINT_BYTES = 128 * 1024;
@@ -140,7 +140,26 @@ export async function readWorkspaceFile(ctx: WorkspaceContext, relativePath: str
 interface ChangeRecord { path: string; projectPath: string; displayPath?: string; resourceProof?: string; runId: string; before: string | null; after: string; afterHash: string; pending: boolean }
 const recordHash = (record: ChangeRecord) => hash(Buffer.from(JSON.stringify([record.path, record.projectPath, record.runId, record.before, record.after, record.afterHash, record.pending])));
 interface CheckpointRecord { id: string; approvedAt: string; previous: ChangeRecord; approved: string; approvedHash: string }
-interface Journal { version: 1; records: ChangeRecord[]; runRecords?: ChangeRecord[]; checkpoints?: CheckpointRecord[] }
+// Per-operation receipts are separate from the cumulative undo and per-run snapshots.
+// The latter deliberately collapse A -> B -> C into A -> C and cannot prove that B existed.
+interface WriteReceipt {
+  version: 1; sessionId: string; runId: string; toolCallId: string; path: string; root: string;
+  beforeHash: string | null; afterHash: string; inputHash: string; workspaceId: string; beforeId: string | null;
+  phase: 'prepared' | 'replacing' | 'applied'; proof: string;
+}
+interface Journal { version: 1; records: ChangeRecord[]; runRecords?: ChangeRecord[]; checkpoints?: CheckpointRecord[]; operations?: WriteReceipt[] }
+const receiptProof = (key: Buffer, op: WriteReceipt) => createHmac('sha256', key).update(JSON.stringify([
+  'write-v1', op.sessionId, op.runId, op.toolCallId, op.path, op.root, op.beforeHash, op.afterHash, op.inputHash,
+  op.workspaceId, op.beforeId, op.phase,
+])).digest('hex');
+async function fileIdentity(file: string, directory = false): Promise<string> {
+  const st = await fs.stat(file, { bigint: true });
+  return [st.dev, st.ino, st.birthtimeNs, ...(directory ? [] : [st.mtimeNs, st.ctimeNs])].join(':');
+}
+function operationInput(value: unknown): string {
+  return hash(Buffer.from(JSON.stringify(value ?? null, (_, item) => item && typeof item === 'object' && !Array.isArray(item)
+    ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item)));
+}
 function journalPath(dataDir: string, sessionId: string) { return path.join(dataDir, 'changes', safeId(sessionId), 'index.json'); }
 async function loadJournal(ctx: WorkspaceContext, sessionId: string): Promise<Journal> {
   await workspaceBoundary(ctx);
@@ -214,8 +233,17 @@ async function atomicJson(file: string, value: unknown, dataDir: string) {
     const handle = await fs.open(temp, 'wx');
     try { await handle.writeFile(JSON.stringify(value, null, 2)); await handle.sync(); }
     finally { await handle.close(); }
-    await privateStoragePath(dataDir, relative);
-    await fs.rename(temp, file);
+    // Windows can briefly deny replacement while another process is reading the index.
+    // Retry only this private, already-fsynced rename, never a project write or an undo.
+    for (let attempt = 0; ; attempt++) {
+      await privateStoragePath(dataDir, relative);
+      try { await fs.rename(temp, file); break; }
+      catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (process.platform !== 'win32' || attempt >= 4 || (code !== 'EPERM' && code !== 'EBUSY')) throw error;
+        await new Promise(resolve => setTimeout(resolve, 25 * (2 ** attempt)));
+      }
+    }
   } finally { await fs.unlink(temp).catch(() => {}); }
 }
 async function locked<T>(key: string, work: () => Promise<T>): Promise<T> {
@@ -224,7 +252,7 @@ async function locked<T>(key: string, work: () => Promise<T>): Promise<T> {
   locks.set(key, next);
   try { return await next; } finally { if (locks.get(key) === next) locks.delete(key); }
 }
-async function atomicWorkspaceWrite(ctx: WorkspaceContext, relative: string, bytes: Buffer) {
+async function atomicWorkspaceWrite(ctx: WorkspaceContext, relative: string, bytes: Buffer, beforeReplace?: () => Promise<void>) {
   let target = await resolveWorkspacePath(ctx, relative, { allowMissing: true, write: true });
   await fs.mkdir(path.dirname(target.absolute), { recursive: true });
   target = await resolveWorkspacePath(ctx, relative, { allowMissing: true, write: true });
@@ -232,10 +260,11 @@ async function atomicWorkspaceWrite(ctx: WorkspaceContext, relative: string, byt
   await fs.writeFile(temp, bytes, { flag: 'wx' });
   try {
     await resolveWorkspacePath(ctx, relative, { allowMissing: true, write: true });
+    await beforeReplace?.();
     await fs.rename(temp, target.absolute);
   } finally { await fs.unlink(temp).catch(() => {}); }
 }
-export async function writeWorkspaceText(input: WorkspaceContext & { sessionId: string; runId: string; relativePath: string; content: string; expectedText?: string; resourceRoot?: string; displayPath?: string }): Promise<void> {
+export async function writeWorkspaceText(input: WorkspaceContext & { sessionId: string; runId: string; relativePath: string; content: string; expectedText?: string; resourceRoot?: string; displayPath?: string; toolCallId?: string; toolInput?: unknown; recoveryRuns?: string[] }): Promise<void> {
   const rel = normalizeRelative(input.relativePath);
   const targetContext = { ...input, projectPath: input.resourceRoot ?? input.projectPath };
   if (typeof input.content !== 'string' || input.content.includes('\0')) throw new Error('只允许写入文本内容。');
@@ -252,6 +281,11 @@ export async function writeWorkspaceText(input: WorkspaceContext & { sessionId: 
     const canonicalRoot = await fs.realpath(targetContext.projectPath);
     const key = workspacePathKey(path.resolve(canonicalRoot, rel));
     const existing = journal.records.find(r => workspacePathKey(path.resolve(r.projectPath, r.path)) === key);
+    const inputHash = operationInput(input.toolInput ?? { content: input.content });
+    if (input.recoveryRuns?.length && journal.operations?.some(op => input.recoveryRuns!.includes(op.runId)
+      && workspacePathKey(path.resolve(op.root, op.path)) === key && op.inputHash === inputHash)) {
+      throw new Error('该文件操作已完成，请读取当前内容，不要重复执行。');
+    }
     if (existing && (before === null || hash(before) !== existing.afterHash)) throw new Error('文件包含本任务之外的新修改；请先结束任务，再在“修改”面板预览并确认当前内容为新起点，或新建会话。');
     const record: ChangeRecord = {
       path: existing?.path ?? rel, projectPath: canonicalRoot, ...(input.displayPath ? { displayPath: input.displayPath } : {}), runId: safeId(input.runId),
@@ -266,11 +300,28 @@ export async function writeWorkspaceText(input: WorkspaceContext & { sessionId: 
     journal.runRecords = [...(journal.runRecords ?? []).filter(r => r.runId !== input.runId || workspacePathKey(path.resolve(r.projectPath, r.path)) !== key), runRecord];
     journal.records = journal.records.filter(r => workspacePathKey(path.resolve(r.projectPath, r.path)) !== key);
     journal.records.push(record);
+    let op: WriteReceipt | undefined;
+    let signingKey: Buffer | undefined;
+    if (input.toolCallId && pathKey(canonicalRoot) === pathKey(input.projectPath)) {
+      signingKey = (await resourceKey(input.dataDir, input.sessionId, true))!;
+      op = { version: 1, sessionId: input.sessionId, runId: record.runId, toolCallId: input.toolCallId, path: record.path,
+        root: canonicalRoot, beforeHash: before ? hash(before) : null, afterHash: record.afterHash, inputHash,
+        workspaceId: await fileIdentity(canonicalRoot, true), beforeId: before ? await fileIdentity(path.resolve(canonicalRoot, rel)) : null,
+        phase: 'prepared', proof: '' };
+      op.proof = receiptProof(signingKey, op);
+      (journal.operations ??= []).push(op);
+    }
     await atomicJson(file, journal, input.dataDir);
     try {
-      const current = await readBytes(targetContext, rel, true);
-      if ((current ? hash(current) : null) !== (before ? hash(before) : null)) throw new Error('文件在保存前发生变化，已取消写入。');
-      await atomicWorkspaceWrite(targetContext, rel, nextBytes);
+      await atomicWorkspaceWrite(targetContext, rel, nextBytes, async () => {
+        if (op && signingKey) {
+          op.phase = 'replacing'; op.proof = receiptProof(signingKey, op);
+          await atomicJson(file, journal, input.dataDir);
+        }
+        const current = await readBytes(targetContext, rel, true);
+        if ((current ? hash(current) : null) !== (before ? hash(before) : null)) throw new Error('文件在保存前发生变化，已取消写入。');
+      });
+      if (op && signingKey) { op.phase = 'applied'; op.proof = receiptProof(signingKey, op); }
       record.pending = false;
       runRecord.pending = false;
       await atomicJson(file, journal, input.dataDir);
@@ -281,6 +332,95 @@ export async function writeWorkspaceText(input: WorkspaceContext & { sessionId: 
     }
   });
 }
+export class RecoveryReview extends Error {
+  constructor(public reason: 'missing' | 'conflict' | 'command' | 'workspace', public file?: string) {
+    super('Recovery requires review');
+  }
+}
+
+/** Called only after explicit desktop admission. No model, command or external path may be replayed here. */
+export async function recoverInterruptedWrites(ctx: WorkspaceContext, sessionId: string, runIds: string[], tools: ToolRecord[], check: () => void,
+  authorize: (file: string) => Promise<void>) {
+  const file = journalPath(ctx.dataDir, sessionId);
+  return locked(file, async () => {
+    const calls = tools.filter(t => runIds.includes(t.runId));
+    const commands = ['powershell', 'start_background_command', 'stop_process', 'poll_process_output'];
+    if (calls.some(t => commands.includes(t.name) && t.status !== 'completed')) throw new RecoveryReview('command');
+    const writes = calls.filter(t => t.name === 'edit_file' || t.name === 'write_file');
+    const journal = await loadJournal(ctx, sessionId);
+    const operations = (journal.operations ?? []).filter(op => runIds.includes(op.runId));
+    const key = await resourceKey(ctx.dataDir, sessionId, false);
+    const { root } = await workspaceBoundary(ctx);
+    const workspaceId = await fileIdentity(root, true);
+    const latest = new Map<string, WriteReceipt>();
+    // No inference from the aggregated undo baseline, including for old sessions.
+    for (const op of operations) {
+      if (!key || op.version !== 1 || op.sessionId !== sessionId || receiptProof(key, op) !== op.proof
+        || pathKey(op.root) !== pathKey(root) || op.workspaceId !== workspaceId) throw new RecoveryReview('workspace');
+      const name = workspacePathKey(normalizeRelative(op.path));
+      const prior = latest.get(name);
+      if (prior && (prior.phase !== 'applied' || prior.afterHash !== op.beforeHash)) throw new RecoveryReview('missing', op.path);
+      latest.set(name, op);
+    }
+    for (const call of writes) {
+      const matching = operations.filter(op => op.runId === call.runId && op.toolCallId === call.id);
+      const target = (call.args as {path?: unknown} | null)?.path;
+      if (matching.length !== 1 || typeof target !== 'string' || path.isAbsolute(target)
+        || workspacePathKey(normalizeRelative(target)) !== workspacePathKey(matching[0].path)) {
+        throw new RecoveryReview('missing', typeof target === 'string' ? target : undefined);
+      }
+    }
+    if (operations.some(op => !writes.some(t => t.runId === op.runId && t.id === op.toolCallId))) throw new RecoveryReview('missing');
+    if (journal.runRecords?.some(r => runIds.includes(r.runId) && !operations.some(op => op.runId === r.runId && workspacePathKey(op.path) === workspacePathKey(r.path)))) {
+      throw new RecoveryReview('missing');
+    }
+    const plans: { op: WriteReceipt; record: ChangeRecord; run: ChangeRecord; apply: boolean }[] = [];
+    for (const [name, op] of latest) {
+      const matches = (r: ChangeRecord) => r.runId === op.runId && pathKey(r.projectPath) === pathKey(root)
+        && workspacePathKey(r.path) === name && r.afterHash === op.afterHash && r.pending === (op.phase !== 'applied');
+      const record = journal.records.find(matches), run = journal.runRecords?.find(matches);
+      if (!record || !run) throw new RecoveryReview('conflict', op.path);
+      const current = await readBytes(ctx, op.path, true);
+      const observed = current ? hash(current) : null;
+      const apply = observed !== op.afterHash;
+      // Before the replace marker we know the rename could never have occurred. Once the
+      // marker exists even identical old bytes could be a user's deliberate rollback.
+      if (apply && (op.phase !== 'prepared' || observed !== op.beforeHash ||
+        (current && await fileIdentity(path.resolve(root, op.path)) !== op.beforeId))) throw new RecoveryReview('conflict', op.path);
+      plans.push({ op, record, run, apply });
+    }
+    if (plans.filter(p => p.apply).length > 1) throw new RecoveryReview('missing');
+    // Complete all checks before mutating anything. Sequential file tools can leave only one
+    // outstanding replacement. A second interruption uses the same signed receipt.
+    for (const { op, record, run, apply } of plans) {
+      if (op.phase === 'applied') continue;
+      check();
+      if (apply) {
+        const target = await resolveWorkspacePath(ctx,op.path,{allowMissing:true,write:true});
+        await authorize(target.absolute);
+        check();
+        const bytes = Buffer.from(record.after, 'base64');
+        decode(bytes);
+        await atomicWorkspaceWrite(ctx, op.path, bytes, async () => {
+          check();
+          op.phase = 'replacing'; op.proof = receiptProof(key!, op);
+          await atomicJson(file, journal, ctx.dataDir);
+          const current = await readBytes(ctx, op.path, true);
+          if ((current ? hash(current) : null) !== op.beforeHash || await fileIdentity(root, true) !== op.workspaceId ||
+            (current && await fileIdentity(path.resolve(root, op.path)) !== op.beforeId)) throw new RecoveryReview('conflict', op.path);
+          check();
+        });
+      }
+      const result = await readBytes(ctx, op.path, true);
+      if (!result || hash(result) !== op.afterHash) throw new RecoveryReview('conflict', op.path);
+      record.pending = run.pending = false;
+      op.phase = 'applied'; op.proof = receiptProof(key!, op);
+      await atomicJson(file, journal, ctx.dataDir);
+    }
+    return { verified: plans.map(p => p.op.path), repaired: plans.filter(p => p.apply).map(p => p.op.path) };
+  });
+}
+
 export async function getRunToolChanges(ctx: WorkspaceContext, sessionId: string, runId: string): Promise<Array<{ path: string; projectPath: string; relativePath: string; before: string | null; after: string; pending: boolean }>> {
   const journal = await loadJournal(ctx, sessionId);
   return (journal.runRecords ?? []).filter(record => record.runId === runId).map(record => ({

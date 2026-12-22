@@ -1,9 +1,16 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { GoalClock, canContinueGoal, DEFAULT_GOAL_BUDGET_MS } from '../src/core/goals';
+import { GoalClock, canContinueGoal, DEFAULT_GOAL_BUDGET_MS, remainingRecoveryTools } from '../src/core/goals';
 import type { GoalState } from '../src/shared/contracts';
 afterEach(() => vi.useRealTimers());
 const goal: GoalState = { id: 'goal-a', objective: 'fix the test', status: 'active', budgetMs: DEFAULT_GOAL_BUDGET_MS, activeMs: 0, updatedAt: '' };
 describe('goal budget and safe continuation (Codex adaptation)', () => {
+  it('does not renew tool allowance after a second interruption or a provider switch',()=>{
+    const runs = [{runId:'first',toolAllowance:5},{runId:'second',toolAllowance:3}];
+    const calls = ['first','first','second','unrelated'].map(runId=>({runId}));
+    expect(remainingRecoveryTools({kind:'openai'},runs,calls,['first','second'])).toBe(2);
+    expect(remainingRecoveryTools({kind:'openai',maxToolCalls:3},runs,calls,['first','second'])).toBe(0);
+    expect(remainingRecoveryTools({kind:'ollama'},runs,calls,[])).toBe(12);
+  });
   it('expires a running operation at two hours, without waiting for settlement', () => {
     vi.useFakeTimers(); let now = 0; const expired = vi.fn();
     const clock = new GoalClock(DEFAULT_GOAL_BUDGET_MS, 0, expired, () => now);

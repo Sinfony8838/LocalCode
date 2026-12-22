@@ -4,9 +4,9 @@ import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { createHash, randomUUID } from 'node:crypto';
 import { Type, type TSchema } from 'typebox';
 import { Check } from 'typebox/value';
-import type { AgentEvent, Approval, ApprovalMode, WorkMode, AttachmentResource, QuestionItem } from '../shared/contracts.js';
+import type { AgentEvent, Approval, ApprovalMode, WorkMode, AttachmentResource, QuestionItem, RunRequest } from '../shared/contracts.js';
 import { executePowerShell } from '../core/command.js';
-import { listWorkspaceFiles, readWorkspaceText, walkWorkspaceFiles, writeWorkspaceText } from '../core/workspace.js';
+import { listWorkspaceFiles, normalizeRelative, readWorkspaceText, walkWorkspaceFiles, writeWorkspaceText } from '../core/workspace.js';
 import { childResource, resolveResource, type ResolvedResource } from '../core/resources.js';
 import { evaluatePermission } from '../core/permissions.js';
 import { startBackgroundCommand, pollBackgroundProcess, stopBackgroundProcess } from '../core/process-manager.js';
@@ -16,6 +16,10 @@ import { postEditSyntaxDiagnostic } from '../core/syntax.js';
 export type ApprovalRequest = Omit<Approval, 'id' | 'runId' | 'sessionId'>;
 
 export interface WorkspaceToolContext extends WorkspaceContext {
+  recoveryRuns?: string[];
+  observeSource?: (file: string, line: number, content: string) => void;
+  delegationPolicy?: RunRequest['delegationPolicy'];
+  evaluation?: boolean;
   sessionId: string;
   runId: string;
   maxResultChars: number;
@@ -174,6 +178,7 @@ async function localExploreFallback(ctx: WorkspaceToolContext, resource: Resolve
 function ensureActive(signal?: AbortSignal) { if (signal?.aborted) { const error = new Error('任务已取消，工具未执行。'); error.name = 'AbortError'; throw error; } }
 function defineTool<T extends TSchema>(tool: ToolDefinition<T>): ToolDefinition { return tool as ToolDefinition; }
 const MUTATION_TOOLS = ['edit_file', 'write_file', 'powershell', 'start_background_command', 'poll_process_output', 'stop_process'];
+export const EVALUATION_TOOLS = new Set(['list_files', 'read_file', 'read_outline', 'search', 'edit_file', 'write_file', 'explore_codebase']);
 function createConversationTools(ctx: WorkspaceToolContext, begin: (name: string, args: unknown, signal?: AbortSignal) => void, result: (text: string) => { content: { type: 'text'; text: string }[]; details: { fullOutput: string } }): ToolDefinition[] {
   const tools: ToolDefinition[] = [];
   if (ctx.workMode === 'plan') tools.push(
@@ -213,7 +218,10 @@ export function createWorkspaceTools(ctx: WorkspaceToolContext): ToolDefinition[
     ensureActive(signal);
   };
   const resolve = async (input: string, options: { directory?: boolean; write?: boolean; allowMissing?: boolean }, id: string, signal?: AbortSignal, preview?: string) => {
+    // Reject absolute paths and attachment aliases before resolving even their metadata.
+    if (ctx.evaluation) normalizeRelative(input, options.directory);
     const resource = await resolveResource(ctx, input, options);
+    if (ctx.evaluation && (!resource.inWorkspace || resource.attachment)) throw new Error('评测只能访问题目工作区。');
     await authorize(options.write ? 'write' : 'read', resource, id, signal, undefined, preview);
     const checked = await resolveResource(ctx, input, options);
     if (checked.absolute !== resource.absolute) throw new Error('审批后资源路径发生变化，操作未执行。');
@@ -257,7 +265,20 @@ export function createWorkspaceTools(ctx: WorkspaceToolContext): ToolDefinition[
         const lines = text.split(/\r?\n/); const start = (args.startLine as number | undefined) ?? 1; const count = (args.maxLines as number | undefined) ?? 100;
         if (start > lines.length) return result(`文件共 ${lines.length} 行，起始行超出范围。`);
         const selected = lines.slice(start - 1, start - 1 + count).map((line, index) => `${start + index}: ${line}`).join('\n');
-        return result(`${args.path}（共 ${lines.length} 行）\n${selected}${start - 1 + count < lines.length ? `\n[还有更多内容；下一页从 ${start + count} 行开始。]` : ''}`);
+        const header = `${args.path}（共 ${lines.length} 行）\n`;
+        const output = result(`${header}${selected}${start - 1 + count < lines.length ? `\n[还有更多内容；下一页从 ${start + count} 行开始。]` : ''}`);
+        if (ctx.observeSource && resource.inWorkspace && !resource.attachment) {
+          const visible = output.content[0].text;
+          let offset = header.length;
+          for (let number = start; number < start + count && number <= lines.length; number++) {
+            const line = lines[number - 1];
+            const rendered = `${number}: ${line}`;
+            if (!visible.startsWith(rendered, offset)) break;
+            ctx.observeSource(resource.relative, number, line);
+            offset += rendered.length + 1;
+          }
+        }
+        return output;
       },
     }),
     defineTool({
@@ -267,7 +288,15 @@ export function createWorkspaceTools(ctx: WorkspaceToolContext): ToolDefinition[
         begin('read_outline', args, signal);
         const resource = await resolve(args.path as string, {}, _id, signal);
         const text = await readResourceText(ctx, resource); ensureActive(signal);
-        return result(extractFileOutline(String(args.path), text));
+        const output = result(extractFileOutline(String(args.path), text));
+        if (ctx.observeSource && resource.inWorkspace && !resource.attachment) {
+          const lines = text.split(/\r?\n/);
+          for (const match of output.content[0].text.matchAll(/\nL(\d+): (.+)/g)) {
+            const number = Number(match[1]);
+            if (lines[number - 1]?.trim().slice(0, 160) === match[2]) ctx.observeSource(resource.relative, number, lines[number - 1]);
+          }
+        }
+        return output;
       },
     }),
     defineTool({
@@ -304,6 +333,8 @@ export function createWorkspaceTools(ctx: WorkspaceToolContext): ToolDefinition[
         };
         const entries = attachment ? [resource.relative] : await walkWorkspaceFiles(resourceWorkspace(ctx, resource.root), resource.relative, 5000);
         const hits: string[] = [];
+        let hitOffset = 0;
+        const matches: { file: string; number: number; line: string; rendered: string; offset: number }[] = [];
         for (const file of entries) {
           ensureActive(signal);
           const display = attachment ? resource.displayPath : childResource(resource, file);
@@ -317,6 +348,7 @@ export function createWorkspaceTools(ctx: WorkspaceToolContext): ToolDefinition[
               const lines = text.split(/\r?\n/);
               for (let index = 0; index < lines.length; index++) {
                 if (matchText(lines[index])) {
+                  const rendered = `${display}:${index + 1}: ${lines[index].slice(0, 300)}`;
                   if (contextLines > 0) {
                     const start = Math.max(0, index - contextLines);
                     const end = Math.min(lines.length - 1, index + contextLines);
@@ -326,8 +358,13 @@ export function createWorkspaceTools(ctx: WorkspaceToolContext): ToolDefinition[
                     }
                     hits.push(block.join('\n'));
                   } else {
-                    hits.push(`${display}:${index + 1}: ${lines[index].slice(0, 300)}`);
+                    hits.push(rendered);
                   }
+                  const hit = hits[hits.length - 1];
+                  if (ctx.observeSource && resource.inWorkspace && !resource.attachment && hitOffset < ctx.maxResultChars) {
+                    matches.push({ file, number: index + 1, line: lines[index], rendered, offset: hitOffset + hit.indexOf(rendered) });
+                  }
+                  hitOffset += hit.length + 1;
                   if (hits.length >= maxResults) break;
                 }
               }
@@ -335,7 +372,11 @@ export function createWorkspaceTools(ctx: WorkspaceToolContext): ToolDefinition[
           }
           if (hits.length >= maxResults) break;
         }
-        return result(hits.join('\n') + (hits.length >= maxResults || entries.length >= 5000 ? '\n[搜索达到结果/扫描上限，请缩小范围。]' : '') || '未找到匹配项。');
+        const output = result(hits.join('\n') + (hits.length >= maxResults || entries.length >= 5000 ? '\n[搜索达到结果/扫描上限，请缩小范围。]' : '') || '未找到匹配项。');
+        for (const match of matches) {
+          if (output.content[0].text.startsWith(match.rendered, match.offset)) ctx.observeSource?.(match.file, match.number, match.line);
+        }
+        return output;
       },
     }),
     defineTool({
@@ -416,10 +457,10 @@ export function createWorkspaceTools(ctx: WorkspaceToolContext): ToolDefinition[
         const preview = hunks.map(h => `替换：\n${h.oldText}\n为：\n${h.newText}`).join('\n---\n');
         const checked = await resolve(args.path as string, { write: true }, _id, signal, preview);
         if (checked.absolute !== resource.absolute) throw new Error('读取后资源路径发生变化，未修改。');
-        await writeWorkspaceText({ ...ctx, resourceRoot: checked.root, relativePath: checked.relative, displayPath: checked.displayPath, content: updated, expectedText: text });
+        await writeWorkspaceText({ ...ctx, toolCallId: _id, toolInput: args, resourceRoot: checked.root, relativePath: checked.relative, displayPath: checked.displayPath, content: updated, expectedText: text });
         ctx.onFileModified?.(checked.displayPath);
         changed();
-        const diagnostic = await postEditSyntaxDiagnostic(checked.displayPath, updated);
+        const diagnostic = ctx.evaluation ? '' : await postEditSyntaxDiagnostic(checked.displayPath, updated);
         return result(`已修改 ${args.path}（共 ${hunks.length} 处替换），原始内容已保存，可在差异面板撤销。${diagnostic}`);
       },
     }),
@@ -429,10 +470,10 @@ export function createWorkspaceTools(ctx: WorkspaceToolContext): ToolDefinition[
       async execute(_id, args, signal) {
         begin('write_file', args, signal); ensureActive(signal);
         const resource = await resolve(args.path as string, { write: true, allowMissing: true }, _id, signal, String(args.content));
-        await writeWorkspaceText({ ...ctx, resourceRoot: resource.root, relativePath: resource.relative, displayPath: resource.displayPath, content: args.content as string });
+        await writeWorkspaceText({ ...ctx, toolCallId: _id, toolInput: args, resourceRoot: resource.root, relativePath: resource.relative, displayPath: resource.displayPath, content: args.content as string });
         ctx.onFileModified?.(resource.displayPath);
         changed();
-        const diagnostic = await postEditSyntaxDiagnostic(resource.displayPath, String(args.content));
+        const diagnostic = ctx.evaluation ? '' : await postEditSyntaxDiagnostic(resource.displayPath, String(args.content));
         return result(`已写入 ${args.path}，修改记录已保存。${diagnostic}`);
       },
     }),
@@ -508,6 +549,8 @@ export function createWorkspaceTools(ctx: WorkspaceToolContext): ToolDefinition[
   let repeatCount = 0;
   return tools
     .filter(tool => {
+      if (ctx.evaluation && !EVALUATION_TOOLS.has(tool.name)) return false;
+      if (tool.name === 'explore_codebase' && (ctx.delegationPolicy === 'solo' || ((ctx.evaluation || ctx.delegationPolicy === 'gated') && !ctx.exploreCodebase))) return false;
       if (!ctx.projectPath && [...MUTATION_TOOLS, 'explore_codebase', 'web_fetch'].includes(tool.name)) return false;
       if (ctx.workMode === 'plan' && MUTATION_TOOLS.includes(tool.name)) return false;
       return true;

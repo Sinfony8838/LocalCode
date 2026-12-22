@@ -5,6 +5,8 @@
 **/cache/
 **/logs/
 **/evidence/
+**/__pycache__/
+*.pyc
 **/app/
 **/models/
 **/runtime/

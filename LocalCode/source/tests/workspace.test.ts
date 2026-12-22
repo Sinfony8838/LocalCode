@@ -1,5 +1,7 @@
 import { workspaceContext } from '../src/core/workspace-context';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { recoverInterruptedWrites } from '../src/core/workspace';
+import type { ToolRecord } from '../src/shared/contracts';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createWorkspaceTools } from '../src/agent/tools.js';
@@ -78,6 +80,85 @@ describe('workspace containment', () => {
 });
 
 describe('journal and safe undo', () => {
+  async function interrupted(phase: 'prepared' | 'replacing' | 'applied') {
+    const f = await fixture(), relativePath = 'code.ts';
+    const target = path.join(f.projectPath, relativePath);
+    const journal = path.join(f.dataDir, 'changes', f.sessionId, 'index.json');
+    const tool = (id: string): ToolRecord => ({ id, runId:f.runId, name:'edit_file', args:{path:relativePath}, status:'failed', createdAt:'' });
+    const calls = [tool('first'),tool('second')];
+    calls[0].status='completed';
+    await fs.writeFile(target, 'A');
+    await writeWorkspaceText({...f,relativePath,toolCallId:'first',content:'B'});
+    const invoke = (authorize: (file:string)=>Promise<void> = async()=>{}) => recoverInterruptedWrites(f,f.sessionId,[f.runId],calls,()=>{},authorize);
+    const rename = fs.rename;
+    // Keep the exact persisted intent, bypassing the ordinary caught-error rollback.
+    let captured = '';
+    const spy = vi.spyOn(fs,'rename').mockImplementation(async (from,to)=>{
+      if (String(to) === journal) {
+        const text = await fs.readFile(from,'utf8');
+        if (JSON.parse(text).operations.at(-1).phase === phase) {
+          captured = text;
+          if (phase === 'prepared') throw new Error('at intent');
+        }
+      }
+      await rename(from,to);
+    });
+    try {
+      await writeWorkspaceText({...f,relativePath,toolCallId:'second',toolInput:{path:relativePath,oldText:'B',newText:'C'},content:'C'});
+    } catch (e) { expect(phase).toBe('prepared'); expect(String(e)).toContain('at intent'); }
+    finally { spy.mockRestore(); }
+    expect(captured).toBeTruthy();
+    await fs.writeFile(journal,captured);
+    return { f, target, journal, invoke, calls };
+  }
+  it.each(['prepared','replacing','applied'] as const)('recovers only the last write at %s and keeps the original undo boundary',async phase=>{
+    const { f, target, journal, invoke } = await interrupted(phase);
+    const before = JSON.parse(await fs.readFile(journal,'utf8'));
+    expect(before.operations[0].afterHash).toBe(before.operations[1].beforeHash);
+    expect(await fs.readFile(target,'utf8')).toBe(phase==='prepared'?'B':'C');
+    expect((await invoke()).repaired).toEqual(phase==='prepared'?['code.ts']:[]);
+    const stat = await fs.stat(target,{bigint:true});
+    expect((await invoke()).repaired).toEqual([]);
+    expect((await fs.stat(target,{bigint:true})).ino).toEqual(stat.ino);
+    await expect(writeWorkspaceText({...f,runId:'resumed',recoveryRuns:[f.runId],toolCallId:'third',
+      toolInput:{newText:'C',oldText:'B',path:'code.ts'}, relativePath:'code.ts',content:'CC'})).rejects.toThrow(/重复/);
+    expect(await fs.readFile(target,'utf8')).toBe('C');
+    await undoChange(f,f.sessionId,'code.ts');
+    expect(await fs.readFile(target,'utf8')).toBe('A');
+    await expect(invoke()).rejects.toMatchObject({reason:'conflict'});
+    expect(await fs.readFile(target,'utf8')).toBe('A');
+  });
+  it.each(['edited','rollback','lost','command','tamper'] as const)('does not alter files with %s evidence', async fault=>{
+    const {target,journal,invoke,calls}=await interrupted(fault==='rollback'?'replacing':'prepared');
+    if (fault==='edited' || fault==='rollback') await fs.writeFile(target,fault==='edited'?'user changes':'B');
+    if (fault==='lost' || fault==='tamper') {
+      const snapshot=JSON.parse(await fs.readFile(journal,'utf8'));
+      if(fault==='lost') delete snapshot.operations; else snapshot.operations[1].beforeHash='0'.repeat(64);
+      await fs.writeFile(journal,JSON.stringify(snapshot));
+    }
+    if(fault==='command') calls.push({...calls[1],id:'cmd',name:'powershell'});
+    const original = await fs.readFile(journal,'utf8');
+    await expect(invoke()).rejects.toThrow();
+    expect(await fs.readFile(journal,'utf8')).toBe(original);
+    expect(await fs.readFile(target,'utf8')).toBe(fault==='edited'?'user changes':'B');
+  });
+  it('reauthorizes a pending write and rechecks the target immediately before replacing it', async()=>{
+    const { invoke, target, journal } = await interrupted('prepared');
+    const before = await fs.readFile(journal,'utf8');
+    await expect(invoke(async file=>{expect(file).toBe(target);throw new Error('access revoked');})).rejects.toThrow(/revoked/);
+    expect(await fs.readFile(journal,'utf8')).toBe(before);
+    await expect(invoke(async file=>{await fs.writeFile(file,'late edit');})).rejects.toMatchObject({reason:'conflict'});
+    expect(await fs.readFile(target,'utf8')).toBe('late edit');
+  });
+  it('refuses the same path in a replacement project directory', async()=>{
+    const {invoke,target,f}=await interrupted('applied');
+    await fs.mkdir(path.join(f.root,'replacement'));
+    const fresh = {...f, projectPath:path.join(f.root,'replacement')};
+    await fs.writeFile(path.join(fresh.projectPath,'code.ts'),'C');
+    await expect(recoverInterruptedWrites(fresh,f.sessionId,[f.runId],[],()=>{},async()=>{})).rejects.toThrow();
+    expect(await fs.readFile(target,'utf8')).toBe('C');
+    expect((await invoke()).repaired).toEqual([]);
+  });
   it('snapshots the actual dirty bytes and restores BOM and CRLF across repeated edits', async () => {
     const f = await fixture(); const file = path.join(f.projectPath, 'dirty.ts');
     const original = Buffer.from('\ufeff// 用户尚未提交的修改\r\nexport const value = 1;\r\n');

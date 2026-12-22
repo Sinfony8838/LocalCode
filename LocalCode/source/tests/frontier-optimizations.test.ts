@@ -22,7 +22,7 @@ const tempRoots: string[] = [];
 afterEach(async () => {
   await killAllBackgroundProcesses();
   for (const root of tempRoots.splice(0)) {
-    await fs.rm(root, { recursive: true, force: true });
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -313,7 +313,7 @@ describe('Step 5: Isolated Read-Only Explore Codebase Subagent', () => {
     expect(text).toContain('calculateTotal');
   });
 
-  it('wires explore_codebase in AgentEngine to an in-memory read-only subagent session', async () => {
+  it.each(['native', 'gated'] as const)('wires %s explore_codebase to an in-memory read-only subagent session', async delegationPolicy => {
     const { projectPath, dataDir } = await createFixture();
     await fs.writeFile(path.join(projectPath, 'feature.ts'), 'export function calculateTotal(items: number[]) { return items.reduce((a, b) => a + b, 0); }');
 
@@ -351,6 +351,7 @@ describe('Step 5: Isolated Read-Only Explore Codebase Subagent', () => {
       type: 'run',
       runId: 'explore-wire-run',
       sessionId: 'explore-wire-session',
+      delegationPolicy, evaluation: delegationPolicy === 'gated',
       ...workspaceContext(projectPath, dataDir),
       prompt: '查找 calculateTotal 在哪里定义',
       provider: {
@@ -371,12 +372,33 @@ describe('Step 5: Isolated Read-Only Explore Codebase Subagent', () => {
       await engine.handle(req);
       expect(events.at(-1)).toMatchObject({ type: 'settled', status: 'completed' });
       expect(payloads).toHaveLength(4);
+      const parentTools = (payloads[0].tools as { function: { name: string } }[]).map(t => t.function.name).sort();
+      if (req.evaluation) expect(parentTools).toEqual(['edit_file', 'explore_codebase', 'list_files', 'read_file', 'read_outline', 'search', 'write_file']);
       const subTools = (payloads[1].tools as { function: { name: string } }[]).map((t) => t.function.name).sort();
       expect(subTools).toEqual(['list_files', 'read_file', 'read_outline', 'search']);
       const toolResult = events.find((e) => e.type === 'tool_result' && !e.isError);
       expect(toolResult).toMatchObject({ result: expect.stringContaining('feature.ts:1') });
       const sessionFiles = await fs.readdir(path.join(dataDir, 'sessions', 'explore-wire-session'));
-      expect(sessionFiles.filter((f) => f.endsWith('.jsonl'))).toHaveLength(1);
+      expect(sessionFiles.filter((f) => f.endsWith('.jsonl'))).toHaveLength(req.evaluation ? 0 : 1);
+      const rawLog = await fs.readFile(path.join(dataDir, 'logs', 'agent-explore-wire-run.jsonl'), 'utf8');
+      if (req.evaluation) expect(rawLog).not.toContain('localcode-frontier-');
+      for (const secret of ['explore-secret-key', 'calculateTotal', 'feature.ts', 'call-exp', 'sub-search']) {
+        expect(rawLog).not.toContain(secret);
+      }
+      const log = rawLog.trim().split('\n').map(line => JSON.parse(line));
+      expect(log.filter(e => e.type === 'model_usage').map(e => e.actor)).toEqual(['parent', 'child', 'child', 'parent']);
+      expect(log.filter(e => e.type === 'tool_end')).toMatchObject([
+        { actor: 'child', toolName: 'search', toolId: 'd1.t1', delegationId: 'd1', isError: false },
+        { actor: 'parent', toolName: 'explore_codebase', toolId: 'p1', isError: false },
+      ]);
+      expect(log.filter(e => e.type.startsWith('delegation_'))).toMatchObject([
+        { type: 'delegation_request', policy: delegationPolicy, delegationId: 'd1', parentToolId: 'p1' },
+        { type: 'delegation_decision', allowed: true },
+        { type: 'delegation_start', delegationId: 'd1' },
+        { type: 'delegation_end', status: 'completed', ...(delegationPolicy === 'gated'
+          ? { reason: 'verified', citationCount: 1, verifiedCount: 1 } : { reason: 'unchecked' }) },
+      ]);
+      expect(log.at(-1)).toMatchObject({ type: 'run_settled', toolCalls: req.evaluation ? 2 : 1, parentToolCalls: 1, childToolCalls: 1 });
     } finally {
       await engine.shutdown();
       server.closeAllConnections();

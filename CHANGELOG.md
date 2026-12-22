@@ -2,6 +2,12 @@
 
 All notable changes to LocalCode are recorded here, compiled from the Git history and [docs/RELEASE_REVIEW.md](docs/RELEASE_REVIEW.md). Dates are Asia/Shanghai (UTC+8). Only versions that reached `main` are listed; intermediate candidate versions (for example 0.1.15–0.1.18 on the application-data isolation branch) are described in the release review. Only v0.2.1 and later have a GitHub Release.
 
+## 0.2.13 — 2026-12-22
+
+- Added opt-in delegation policies and parent/child telemetry. Native delegation stays the default. Gated exploration checks available tool calls, duplicate questions and source references.
+- Added a user-triggered recovery flow for interrupted project edits. It verifies write receipts before continuing and pauses for conflicts, missing evidence and unconfirmed commands.
+- Added a [standalone evaluation suite](evals/README.md) with two Commander.js tasks, isolated grading, artifact replay, a budgeted DeepSeek API runner and Python reports. CI uses scripted responses only. The [public benchmark adapter](evals/public/README.md) tracks external controls separately.
+
 ## 0.2.12 — 2026-11-23
 
 ### Fixed

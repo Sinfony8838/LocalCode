@@ -49,6 +49,7 @@ export class Store {
       }
       for (const run of session.runs ?? []) if (run.status === 'running') {
         run.status = 'interrupted'; run.endedAt = session.updatedAt;
+        run.recoverable = !!session.projectId && session.workMode === 'execute';
         delete run.finalMessageId;
         run.durationMs = Math.max(0, Date.parse(run.endedAt) - Date.parse(run.startedAt));
         Object.assign(run, session.projectId ? await recoverRunChanges(this.sessionWorkspace(session.id), session.id, run.runId) : { changes: [], changeScope: 'file_tools' as const });
@@ -163,7 +164,10 @@ export class Store {
     await this.persist();
     return structuredClone(session);
   }
-  async beginRun(sessionId: string, prompt: string, providerId: string, modelId?: string, options: { attachments?: AttachmentInfo[]; approvalMode?: ApprovalMode; workMode?: WorkMode; automatic?: boolean } = {}) {
+  async beginRun(sessionId: string, prompt: string, providerId: string, modelId?: string, options: {
+    recovery?: { resumedFrom: string; verifiedWrites: string[]; repairedWrites: string[] }; toolAllowance?: number;
+    attachments?: AttachmentInfo[]; approvalMode?: ApprovalMode; workMode?: WorkMode; automatic?: boolean;
+  } = {}) {
     const s = this.session(sessionId); this.provider(providerId);
     const workspace = this.sessionWorkspace(sessionId);
     if (s.projectId) await workspaceBoundary(workspace);
@@ -184,7 +188,8 @@ export class Store {
     s.updatedAt = new Date().toISOString();
     if (s.title === '新会话') s.title = (prompt.trim() || options.attachments?.[0]?.name || '附件任务').replace(/\s+/g, ' ').slice(0, 36);
     s.messages.push({ id: randomUUID(), role: 'user', text: prompt, createdAt: s.updatedAt, runId: s.runId, ...(options.attachments?.length ? { attachments: options.attachments } : {}), ...(options.automatic ? { automatic: true } : {}) });
-    const run = { runId: s.runId, startedAt: s.updatedAt, status: 'running' as const, changes: [], changeScope: 'workspace_snapshot' as const };
+    const run = { recoveryVersion: 1 as const, ...options.recovery, ...(options.toolAllowance ? {toolAllowance:options.toolAllowance} : {}),
+      runId: s.runId, startedAt: s.updatedAt, status: 'running' as const, changes: [], changeScope: 'workspace_snapshot' as const };
     (s.runs ??= []).push(run);
     try { if (s.projectId) await beginRunChanges(workspace, sessionId, s.runId); }
     catch (error) { if (isWorkspaceAccessError(error)) throw error; /* Ordinary snapshot failures remain visible in the summary. */ }
@@ -203,7 +208,7 @@ export class Store {
       const endedAt = event.recordedAt!;
       const evidence = current.projectId ? await finishRunChanges(this.sessionWorkspace(event.sessionId), event.sessionId, event.runId) : { changes: [], changeScope: 'file_tools' as const };
       const finalMessageId = event.status === 'completed' ? run.finalMessageId : undefined;
-      event = { ...event, summary: { ...run, ...evidence, status: event.status, endedAt, durationMs: Math.max(0, Date.parse(endedAt) - Date.parse(run.startedAt)), finalMessageId } };
+      event = { ...event, summary: { ...run, ...evidence, ...(event.unexpectedExit && event.status === 'interrupted' && current.projectId && current.workMode === 'execute' ? { recoverable: true } : {}), status: event.status, endedAt, durationMs: Math.max(0, Date.parse(endedAt) - Date.parse(run.startedAt)), finalMessageId } };
     }
     this.state.sessions[index] = reduceAgentEvent(this.state.sessions[index], event);
     if (event.type === 'part_delta' || event.type === 'text_delta' || event.type === 'progress') {

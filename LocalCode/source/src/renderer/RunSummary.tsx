@@ -1,7 +1,7 @@
 import { t, useLocale } from './i18n';
 import React, { useState } from 'react';
 import { ChevronDown, Files } from 'lucide-react';
-import type { RunSummary as Summary } from '../shared/contracts';
+import type { RunSummary as Summary, SessionView } from '../shared/contracts';
 import { ArtifactLink } from './Artifacts';
 
 export function runDuration(ms = 0) {
@@ -18,6 +18,31 @@ export function RunTiming({ run }: { run: Summary }) {
   </div>;
 }
 
+export function RecoveryCard({session, pending, onContinue, onReview}: {
+  session: SessionView; pending: boolean; onContinue(): void; onReview(): void;
+}) {
+  useLocale();
+  const last = session.runs?.at(-1);
+  if (session.status !== 'interrupted' || !last?.recoverable || last.runId !== session.runId || session.archivedAt) return null;
+  const calls = session.tools.filter(tool => tool.runId === last.runId);
+  const confirmed = calls.filter(tool => tool.status === 'completed').at(-1);
+  const pendingCalls = calls.filter(tool => tool.status !== 'completed');
+  const describe = (call: typeof calls[number]) => {
+    const file = (call.args as {path?:unknown} | null)?.path;
+    return call.name + (typeof file === 'string' ? ' · ' + file : '');
+  };
+  return <section className="recovery-card" aria-label={t('中断恢复')}>
+    <strong>{t('任务意外中断，已暂停')}</strong>
+    <span>{t('上次确认的操作')} · {confirmed ? describe(confirmed) : t('无')}</span>
+    {pendingCalls.map((call, i) => <span key={i}>{t('待核验')} · {describe(call)}</span>)}
+    <span>{last.recoveryVersion === 1 ? t('继续前会核验文件。遇到冲突将暂停，不会重放命令。') : t('缺少单次写入记录，请先核对文件。')}</span>
+    <div>
+      <button type="button" className="secondary-button" onClick={onReview}>{t('查看文件差异')}</button>
+      {last.recoveryVersion === 1 && <button type="button" className="primary-button" disabled={pending} onClick={onContinue}>{t('核验并继续')}</button>}
+    </div>
+  </section>;
+}
+
 export default function RunSummary({ run, showTiming = true }: { run: Summary; showTiming?: boolean }) {
   useLocale();
   const [expanded, setExpanded] = useState(true);
@@ -27,9 +52,10 @@ export default function RunSummary({ run, showTiming = true }: { run: Summary; s
   const deletions = run.changes.reduce((sum, change) => sum + (change.deletions || 0), 0);
   const incompleteCounts = run.changes.some(change => change.additions === null || change.deletions === null);
   const visibleChanges = showAll ? run.changes : run.changes.slice(0, 3);
-  if (!showTiming && !run.changes.length && !run.changesError) return null;
+  if (!showTiming && !run.changes.length && !run.changesError && !run.resumedFrom) return null;
   return <section className={`run-summary ${run.status}`} data-run-id={run.runId} aria-label={t('本轮运行记录')}>
     {showTiming && <RunTiming run={run} />}
+    {run.resumedFrom && <div className="run-timing">{t('续做前核验 {total} 个文件，补写 {repaired} 个', { total: run.verifiedWrites?.length ?? 0, repaired: run.repairedWrites?.length ?? 0 })}</div>}
     {!!run.changes.length && <div className="run-changes-card">
       <button className="run-summary-heading" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
         <span className="run-summary-icon"><Files size={20} /></span>

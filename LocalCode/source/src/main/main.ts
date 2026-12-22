@@ -7,7 +7,7 @@ import { Store } from './store';
 import { prepareStartupStorage, STARTUP_STORAGE_ERROR, LOG_STORAGE_ERROR } from './startup-storage';
 import { RequestScheduler } from './request-scheduler';
 import { AttachmentStore } from './attachments';
-import { GoalClock, canContinueGoal, continuationPrompt, DEFAULT_GOAL_BUDGET_MS, WORK_TOOLS } from '../core/goals';
+import { GoalClock, canContinueGoal, continuationPrompt, DEFAULT_GOAL_BUDGET_MS, WORK_TOOLS, remainingRecoveryTools } from '../core/goals';
 import { removeSessionChanges } from '../core/run-changes';
 import { removeSessionStorage } from '../core/session-storage';
 import { ArtifactController } from './artifacts';
@@ -19,8 +19,8 @@ import { providerSchema, testConnection, generateSessionTitle } from './provider
 import { selectProviderModel } from '../shared/providers';
 import { translate, type AppLocale } from '../shared/i18n';
 import { PetController } from './pets';
-import { workspaceBoundary, workspaceContext } from '../core/workspace-context';
-import { listWorkspaceFiles, readWorkspaceFile, getChanges, undoChange, previewChangeCheckpoint, checkpointChange } from '../core/workspace';
+import { contained, workspaceBoundary, workspaceContext } from '../core/workspace-context';
+import { listWorkspaceFiles, readWorkspaceFile, getChanges, undoChange, previewChangeCheckpoint, checkpointChange, recoverInterruptedWrites, RecoveryReview } from '../core/workspace';
 import { cleanupOwnedCommands } from '../core/command';
 import type { AgentEvent, AppEvent, ModelHealth, ProviderSecret, WorkerCommand, TransportMessage, TransportGrant, SendInput, GoalState, WorkMode } from '../shared/contracts';
 
@@ -140,7 +140,7 @@ function scheduleContinuation(active: ActiveRun, status: string) {
   }, 150);
   continuations.set(session.id, timer);
 }
-async function startRun(arg: SendInput, automatic?: {goalId: string; revision: number}) {
+async function startRun(arg: SendInput, automatic?: {goalId: string; revision: number}, resumeFrom?: string) {
   if (changingFiles) throw new Error(tr('正在保存文件修改记录，请稍后再开始任务。'));
   const locale=store.settings().locale;
   if (!automatic) {
@@ -149,22 +149,47 @@ async function startRun(arg: SendInput, automatic?: {goalId: string; revision: n
     if (pending?.automatic) { pending.cancelled = true; while (starting.get(arg.sessionId) === pending) await new Promise(resolve => setTimeout(resolve, 10)); }
   }
   if (quitting || runs.has(arg.sessionId) || starting.has(arg.sessionId)) throw new Error('此会话已有任务运行中，请先停止或等待完成。');
+  if (resumeFrom) { assertChangesIdle(); changingFiles = true; }
   // Atomic admission: no await between checking and reserving the per-session start slot.
   const startup = { cancelled: false, automatic: !!automatic }; starting.set(arg.sessionId, startup);
   let active: ActiveRun | undefined; let begun: {id: string; runId?: string} | undefined;
+  let activatedGoal: string | undefined;
   try {
     await recovering.get(arg.sessionId); await eventQueue;
     const current = store.session(arg.sessionId);
     const shouldGenerateTitle = current.title === '新会话' && current.messages.length === 0;
     const mode = arg.workMode ?? current.workMode ?? 'execute';
+    const recoveryRuns: string[] = [];
+    const resumeGoal = resumeFrom && current.goal?.status !== 'complete' ? current.goal : undefined;
+    if (resumeFrom) {
+      const last = current.runs?.at(-1);
+      if (!current.projectId || current.archivedAt || current.status !== 'interrupted' || mode !== 'execute' ||
+          current.runId !== resumeFrom || last?.runId !== resumeFrom || !last.recoverable || last.status !== 'interrupted') throw new Error(tr('该次中断已失效，请刷新任务。'));
+      let source: typeof last | undefined = last;
+      while (source) {
+        if (source.recoveryVersion !== 1 || recoveryRuns.includes(source.runId)) throw new Error(tr('缺少单次写入记录，请先核对文件。'));
+        recoveryRuns.unshift(source.runId);
+        const prior: string | undefined = source.resumedFrom;
+        if (!prior) break;
+        source = current.runs?.find(r => r.runId === prior);
+        if (!source) throw new Error(tr('缺少单次写入记录，请先核对文件。'));
+      }
+      if (resumeGoal && (resumeGoal.status === 'budget_limited' || resumeGoal.status === 'usage_limited' || resumeGoal.activeMs >= resumeGoal.budgetMs)) throw new Error('预算已用完，请先增加预算。');
+    }
     const check = () => {
       if (quitting || startup.cancelled) throw new Error('启动已取消。');
+      if (resumeGoal) {
+        const latest = store.session(arg.sessionId).goal;
+        if (!latest || latest.id !== resumeGoal.id || latest.activeMs >= latest.budgetMs || (activatedGoal && latest.status !== 'active')) throw new Error('目标恢复已取消。');
+      }
       if (automatic && ((userRevisions.get(arg.sessionId) ?? 0) !== automatic.revision || current.goal?.id !== automatic.goalId || current.goal.status !== 'active' || current.workMode === 'plan')) throw new Error('自动续跑已取消。');
     };
     check();
     const provider = selectProviderModel(store.provider(arg.providerId), arg.modelId);
+    const toolAllowance = remainingRecoveryTools(provider, current.runs ?? [], current.tools, recoveryRuns);
+    if (resumeFrom && toolAllowance < 1) throw new Error(tr('上轮工具额度已用完，请发送新消息继续。'));
     if (provider.kind === 'ollama') {
-      if (arg.goal || automatic) throw new Error('本地模型不支持目标模式，请选择云端模型。');
+      if (arg.goal || automatic || resumeGoal) throw new Error('本地模型不支持目标模式，请选择云端模型。');
       if (current.goal?.status === 'active') await store.updateGoal(current.id, current.goal.id, { status: 'paused', reason: '已切换到本地模型。' });
       const h = await health(); if (!h.online || !h.modelAvailable) throw new Error(h.message || '本地模型不可用');
     }
@@ -189,9 +214,40 @@ async function startRun(arg: SendInput, automatic?: {goalId: string; revision: n
         activeMs: 0, status: 'active', updatedAt: new Date().toISOString() });
     }
     check();
-    const prompt = arg.prompt.trim() || (arg.goal ? arg.goal.objective : '请根据附件内容帮助我。');
+    let prompt = arg.prompt.trim() || (arg.goal ? arg.goal.objective : '请根据附件内容帮助我。');
+    let recovery: { resumedFrom: string; verifiedWrites: string[]; repairedWrites: string[] } | undefined;
+    if (resumeFrom) {
+      const workspace = store.sessionWorkspace(current.id);
+      const evidence = await recoverInterruptedWrites(workspace, current.id, recoveryRuns, current.tools, check, async file => {
+        // Only ordinary in-project text edits are authorized in every execute-mode policy.
+        // Never consult a stale grant, even if the original run used full access.
+        const live = store.session(current.id);
+        const boundary = await workspaceBoundary(store.sessionWorkspace(current.id));
+        boundary.rejectProtected(file);
+        if (live.runId !== resumeFrom || live.workMode !== 'execute' || live.archivedAt ||
+            !contained(boundary.root, file)) throw new RecoveryReview('workspace');
+      }).catch(error => {
+        check();
+        if (error instanceof RecoveryReview) {
+          const label = error.reason === 'command' ? '命令结果不明，请先核对，未重放命令。'
+            : error.reason === 'missing' ? '缺少单次写入记录，请先核对文件。'
+            : error.reason === 'conflict' ? '文件状态与记录不符，请查看差异。' : '工作区或记录已变化，请先核对。';
+          throw new Error(tr(label) + (error.file ? ' ' + error.file : ''));
+        }
+        throw new Error(tr('工作区或记录已变化，请先核对。'));
+      });
+      check();
+      recovery = { resumedFrom: resumeFrom, verifiedWrites: evidence.verified, repairedWrites: evidence.repaired };
+      const original = resumeGoal?.objective ?? current.messages.find(m => m.runId === recoveryRuns[0] && m.role === 'user')?.text ?? '';
+      prompt = tr('核验后继续任务') + '\n' + original + '\n' + tr('已核验以下文件。先读取当前内容，只做剩余工作，不要重复写入或重放命令。') + '\n' + JSON.stringify(evidence.verified);
+      if (resumeGoal) {
+        activatedGoal = resumeGoal.id;
+        await store.updateGoal(current.id, resumeGoal.id, { status: 'active', reason: undefined });
+        check();
+      }
+    }
     const publicAttachments = fresh.map(({storagePath: _privatePath, ...metadata}) => metadata);
-    const session = await store.beginRun(arg.sessionId, prompt, arg.providerId, provider.model, { attachments: publicAttachments, approvalMode: arg.approvalMode, workMode: mode, automatic: !!automatic });
+    const session = await store.beginRun(arg.sessionId, prompt, arg.providerId, provider.model, { recovery, toolAllowance, attachments: publicAttachments, approvalMode: arg.approvalMode, workMode: mode, automatic: !!automatic });
     begun = session; check();
     const child = createWorker(session.id, provider.kind !== 'ollama' ? secret.apiKey : undefined);
     const goal = session.goal?.status === 'active' && provider.kind !== 'ollama' ? session.goal : undefined;
@@ -207,14 +263,17 @@ async function startRun(arg: SendInput, automatic?: {goalId: string; revision: n
     }
     check();
     post(active, { type: 'run', runId: session.runId!, sessionId: session.id, ...store.sessionWorkspace(session.id),
-      piFile: session.piFile, provider: secret, prompt, locale, approvalMode: session.approvalMode, workMode: mode, grants: [...(sessionGrants.get(session.id) ?? [])],
+      piFile: session.piFile, provider: secret, prompt, locale, approvalMode: resumeFrom ? 'ask' : session.approvalMode, workMode: mode,
+      grants: resumeFrom ? [] : [...(sessionGrants.get(session.id) ?? [])], recoveryRuns: resumeFrom ? recoveryRuns : undefined,
+      maxToolCalls: resumeFrom ? toolAllowance : undefined,
       attachments: resources, newAttachmentIds: fresh.map(item => item.id), goal: goal ? {id: goal.id, objective: goal.objective} : undefined, automatic: !!automatic });
     emit({ type: 'state_changed' }); return {runId: session.runId!};
   } catch (error) {
+    if (activatedGoal && store.session(arg.sessionId).goal?.status === 'active') await store.updateGoal(arg.sessionId, activatedGoal, { status: 'paused' });
     if (active) await processEvent({type:'settled',runId:active.runId,sessionId:active.sessionId,status:quitting||startup.cancelled?'interrupted':'failed',error:(error as Error).message});
     else if (begun?.runId) emit(await store.event({type:'settled',runId:begun.runId,sessionId:begun.id,status:'failed',error:(error as Error).message}) ?? {type:'state_changed'});
     throw error;
-  } finally { starting.delete(arg.sessionId); }
+  } finally { starting.delete(arg.sessionId); if (resumeFrom) changingFiles = false; }
 }
 async function processEvent(raw: AgentEvent) {
   const active = runs.get(raw.sessionId);
@@ -294,7 +353,7 @@ function createWorker(sessionId: string, apiKey?: string) {
     eventQueue = eventQueue.then(async () => {
       // Never sweep another live session's command ownership records.
       if (workerPid) await cleanupCommands(workerPid);
-      if (ended && runs.get(sessionId)?.child === child && runs.get(sessionId)?.runId === ended.runId) await processEvent({ type: 'settled', ...ended, status: 'interrupted', error: tr('Agent 进程退出（{code}），未自动重放任何命令。', { code: code ?? 'unknown' }) });
+      if (ended && runs.get(sessionId)?.child === child && runs.get(sessionId)?.runId === ended.runId) await processEvent({ type: 'settled', ...ended, status: 'interrupted', unexpectedExit: !active?.cancelRequested && !quitting, error: tr('Agent 进程退出（{code}），未自动重放任何命令。', { code: code ?? 'unknown' }) });
     }).catch(error => { log.write(`Worker exit: ${error.message}\n`); });
     const recovery = eventQueue;
     recovering.set(sessionId, recovery);
@@ -346,6 +405,7 @@ const schemas: Record<string, z.ZodType> = {
   renameSession: z.object({ sessionId: id, title: z.string().trim().min(1).max(100) }).strict(),
   archiveSession: z.object({ sessionId: id, archived: z.boolean() }).strict(),
   deleteSession: id,
+  resumeInterrupted: z.object({sessionId:id,runId:id,providerId,modelId:z.string().min(1).max(200).optional()}).strict(),
   send: z.object({ sessionId: id, prompt: z.string().trim().max(30000), providerId, modelId: z.string().min(1).max(200).optional(), draftKey: z.string().regex(/^[A-Za-z0-9:_-]{1,160}$/).optional(),
     attachmentIds: z.array(id).max(10).optional(), approvalMode: z.enum(['ask','auto','full']).optional(), workMode: z.enum(['execute','plan']).optional(),
     goal: z.object({objective:z.string().trim().min(1).max(10000),budgetMs:z.number().int().min(900000).max(86400000)}).strict().optional() }).strict(), stop: id,
@@ -440,6 +500,7 @@ async function invoke(method: string, arg: any) {
     }
     case 'copyText': await clipboard.writeText(arg); return;
     case 'send': return startRun(arg);
+    case 'resumeInterrupted': return startRun({sessionId:arg.sessionId,providerId:arg.providerId,modelId:arg.modelId,prompt:tr('核验后继续任务')}, undefined, arg.runId);
     case 'stop': {
       cancelContinuation(arg); markCancelling(arg); const goal = store.session(arg).goal;
       if (goal?.status === 'active') await store.updateGoal(arg, goal.id, {status:'paused',reason:'已由用户停止。'});
@@ -476,6 +537,11 @@ async function invoke(method: string, arg: any) {
     case 'controlGoal': {
       const session = store.session(arg.sessionId); const goal = session.goal;
       if (!goal || goal.id !== arg.goalId) throw new Error('目标已失效。');
+      if (arg.action === 'resume' && session.status === 'interrupted' && session.runs?.at(-1)?.recoverable) {
+        if (!session.runId || goal.status === 'complete') throw new Error('目标已失效。');
+        await startRun({sessionId:session.id,providerId:arg.providerId ?? session.providerId,modelId:arg.modelId ?? session.modelId,prompt:tr('核验后继续任务')}, undefined, session.runId);
+        return;
+      }
       if (arg.action !== 'budget') cancelContinuation(arg.sessionId);
       if (arg.action === 'pause' || arg.action === 'clear') {
         markCancelling(session.id);

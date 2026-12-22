@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createWorkspaceTools } from '../src/agent/tools';
-import { checkpointChange, getChanges, getRunToolChanges, MAX_CHECKPOINT_BYTES, MAX_FILE_BYTES, previewChangeCheckpoint, readWorkspaceText, undoChange, writeWorkspaceText } from '../src/core/workspace';
+import { checkpointChange, getChanges, getRunToolChanges, MAX_CHECKPOINT_BYTES, MAX_FILE_BYTES, previewChangeCheckpoint, readWorkspaceText, recoverInterruptedWrites, undoChange, writeWorkspaceText } from '../src/core/workspace';
 
 const roots: string[] = [];
 const testBase = path.resolve('tests');
@@ -32,6 +32,18 @@ async function fixture(original: string | null = 'const value=1;\n') {
 }
 
 describe('explicit external-edit checkpoints', () => {
+  it('will not reapply an old tool operation across a user-approved checkpoint', async()=>{
+    const f = await fixture();
+    await f.checkpoint(await f.preview());
+    const runId='new-run', args={path:'code.ts',content:'next'};
+    await writeWorkspaceText({...f,runId,toolCallId:'w',toolInput:args,relativePath:args.path,content:args.content});
+    await fs.writeFile(f.file,'new baseline');
+    await f.checkpoint(await f.preview());
+    const snapshot=await f.journal();
+    await expect(recoverInterruptedWrites(f,f.sessionId,[runId],[{runId,id:'w',name:'write_file',args,status:'failed',createdAt:''}],()=>{},async()=>{})).rejects.toMatchObject({reason:'conflict'});
+    expect(await f.journal()).toEqual(snapshot);
+    expect(await fs.readFile(f.file,'utf8')).toBe('new baseline');
+  });
   it.each(['const value=1;\n', null])('requires approval after rereading; undo preserves formatted bytes and archives old evidence (%s)', async original => {
     const f = await fixture(original);
     const beforeJournal = await f.journal(); const beforeRun = await getRunToolChanges(f, f.sessionId, f.runId);
@@ -113,6 +125,16 @@ describe('explicit external-edit checkpoints', () => {
     expect(beforeLink.checkpoints).toBeUndefined();
   });
 
+  it.skipIf(process.platform !== 'win32')('retries a transient private index lock without repeating the file operation', async () => {
+    const f = await fixture();
+    const review = await f.preview();
+    const spy = vi.spyOn(fs,'rename').mockRejectedValueOnce(Object.assign(new Error('read lock'),{code:'EPERM'}));
+    await f.checkpoint(review);
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(spy.mock.calls[0]).toEqual(spy.mock.calls[1]);
+    expect((await f.journal()).checkpoints).toHaveLength(1);
+    expect(await fs.readFile(f.file,'utf8')).toBe(f.formatted);
+  });
   it('keeps the old journal intact when the atomic checkpoint commit fails', async () => {
     const f = await fixture(); const preview = await f.preview(); const before = await fs.readFile(f.journalPath);
     vi.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('disk rename failed'));

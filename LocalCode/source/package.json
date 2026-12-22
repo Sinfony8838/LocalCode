@@ -1,6 +1,6 @@
 {
   "name": "localcode-desktop",
-  "version": "0.2.12",
+  "version": "0.2.13",
   "private": true,
   "type": "module",
   "description": "LocalCode - local-first coding workspace",
@@ -40,7 +40,8 @@
     "rehype-highlight": "7.0.2",
     "highlight.js": "11.12.0",
     "lucide-react": "1.61.0",
-    "playwright": "1.64.1"
+    "playwright": "1.64.1",
+    "quickjs-wasi": "3.6.2"
   },
   "overrides": {
     "undici@8.10.2": "8.12.2"

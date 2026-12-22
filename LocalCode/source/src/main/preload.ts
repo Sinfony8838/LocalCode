@@ -8,6 +8,7 @@ const api: LocalCodeApi = {
   createSession: id => invoke('createSession', id), openSession: id => invoke('openSession', id), renameSession: input => invoke('renameSession', input),
   archiveSession: input => invoke('archiveSession', input), deleteSession: id => invoke('deleteSession', id),
   moveSession: input => invoke('moveSession', input), setProjectPinned: input => invoke('setProjectPinned', input), renameProject: input => invoke('renameProject', input), setSidebar: input => invoke('setSidebar', input),
+  resumeInterrupted: input => invoke('resumeInterrupted', input),
   send: input => invoke('send', input), stop: id => invoke('stop', id), approve: input => invoke('approve', input),
   pickAttachments: input => invoke('pickAttachments', input), importAttachments: input => invoke('importAttachments', input),
   answerQuestion: input => invoke('answerQuestion', input), acceptPlan: input => invoke('acceptPlan', input), controlGoal: input => invoke('controlGoal', input),

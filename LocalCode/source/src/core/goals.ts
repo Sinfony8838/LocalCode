@@ -7,6 +7,18 @@ import type { GoalState, WorkMode } from '../shared/contracts';
  * Persistence and worker admission remain in the authoritative main process.
  */
 export const DEFAULT_GOAL_BUDGET_MS = 2 * 60 * 60 * 1000;
+
+/** Keep the interrupted run's allowance, even after switching providers or restarting twice. */
+export function remainingRecoveryTools(provider: {kind:string; maxToolCalls?:number}, runs: readonly {runId:string; toolAllowance?:number}[],
+  calls: readonly {runId:string}[], recoveryRuns: readonly string[]) {
+  const limit = provider.maxToolCalls ?? (provider.kind === 'ollama' ? 12 : 100);
+  let remaining = limit;
+  for (const id of recoveryRuns) {
+    const priorLimit = runs.find(r=>r.runId===id)?.toolAllowance;
+    remaining = Math.min(remaining, priorLimit ?? remaining) - calls.filter(t=>t.runId===id).length;
+  }
+  return Math.max(0, remaining);
+}
 export const WORK_TOOLS = new Set([
   'list_files', 'read_file', 'read_outline', 'search', 'explore_codebase', 'web_fetch',
   'write_file', 'edit_file', 'powershell', 'start_background_command', 'poll_process_output', 'stop_process',

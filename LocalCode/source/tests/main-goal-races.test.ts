@@ -5,6 +5,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { transformSync } from 'esbuild';
 import * as goals from '../src/core/goals';
+import * as i18n from '../src/shared/i18n';
 import { selectProviderModel } from '../src/shared/providers';
 
 // Execute the actual main-process functions with inert Electron/disk adapters.
@@ -27,6 +28,7 @@ function harness() {
   const noop = () => {};
   const inertClass = class {};
   const modules:Record<string,unknown> = {
+    '../shared/i18n':i18n,
     electron:{app:{setPath:noop,setAppLogsPath:noop,requestSingleInstanceLock:()=>false,quit:noop,exit:noop},dialog:{showErrorBox:noop},protocol:{registerSchemesAsPrivileged:noop},safeStorage:{decryptString:()=> 'fixture-secret'}},
     'node:fs':{mkdirSync:noop,createWriteStream:()=>({write:noop,on:noop})},'node:fs/promises':{},'node:path':path,'node:crypto':crypto,
     './startup-storage':{prepareStartupStorage:()=>({dataDir:'D:\\isolated-main-test\\data',cacheDir:'D:\\isolated-main-test\\cache',logsDir:'D:\\isolated-main-test\\logs',logPath:'test.log',logFd:1})},
@@ -41,6 +43,22 @@ function harness() {
 import * as zod from 'zod';
 afterEach(()=>{vi.clearAllTimers();vi.useRealTimers();});
 describe('main-process goal admission races',()=>{
+  it('reserves a single slot across both resume buttons and rejects stale and exhausted attempts', async()=>{
+    const h = harness(), gate = deferred(), s = h.state.session;
+    Object.assign(s,{projectId:'project',status:'interrupted',runId:'interrupted',runs:[{runId:'interrupted',status:'interrupted',recoverable:true,recoveryVersion:1}]});
+    s.goal.status='paused'; h.state.attachmentGate=gate.promise;
+    const resume={sessionId:s.id,runId:s.runId,providerId:'cloud'};
+    await expect(h.invoke('resumeInterrupted',{...resume,runId:'old'})).rejects.toThrow('失效');
+    s.goal.activeMs=s.goal.budgetMs;
+    await expect(h.invoke('resumeInterrupted',resume)).rejects.toThrow('预算');
+    s.goal.activeMs=50;
+    const pending=h.invoke('resumeInterrupted',resume);
+    await expect(h.invoke('resumeInterrupted',resume)).rejects.toThrow();
+    await expect(h.invoke('controlGoal',{sessionId:s.id,goalId:'goal',action:'resume'})).rejects.toThrow();
+    const stopping=h.invoke('stop',s.id); gate.resolve();
+    await expect(pending).rejects.toThrow('启动已取消'); await stopping;
+    expect(h.state.begins).toBe(0); expect(s.goal.activeMs).toBe(50); expect(s.goal.status).toBe('paused');
+  });
   it('invalidates approval and session grants before awaiting pause persistence',async()=>{
     const h=harness(),gate=deferred();h.state.updateGate=gate.promise;
     const messages:any[]=[];h.state.session.approval={id:'approval',runId:'run',permissionKey:'grant'};

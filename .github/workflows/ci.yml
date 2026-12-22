@@ -49,6 +49,22 @@ jobs:
         working-directory: LocalCode/source
       - run: npm run build
         working-directory: LocalCode/source
+      - name: Verify offline evaluation, replay and reports
+        shell: pwsh
+        run: |
+          node --test "evals/tests/*.test.mjs"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B -m unittest discover -s evals/analysis
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node evals/runner/pilot.mjs --offline
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $run = Get-ChildItem evals/evidence -Directory -Filter "offline-*" | Sort-Object Name | Select-Object -Last 1
+          node evals/runner/pilot.mjs --regrade $run.FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B evals/analysis/report.py $run.FullName
+      - name: Verify interrupted writes in the source desktop
+        run: node scripts/acceptance-recovery.mjs
+        working-directory: LocalCode/source
       - name: Verify desktop pet image API helpers with local fixtures
         id: pet_skill
         continue-on-error: true
@@ -117,6 +133,8 @@ jobs:
         working-directory: LocalCode/source
         run: |
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          node scripts/acceptance-recovery.mjs "../app/releases/$version/LocalCode-win32-x64/LocalCode.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/acceptance-artifacts.mjs "../app/releases/$version/LocalCode-win32-x64/LocalCode.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/acceptance-model-setup.mjs "../app/releases/$version/LocalCode-win32-x64/LocalCode.exe"

@@ -1,0 +1,93 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempDisposable } from 'node:fs/promises';
+import path from 'node:path';
+import { tmpdir } from 'node:os';
+import { Budget, MODEL, cost } from '../runner/budget.mjs';
+import { openGateway, preflight, deepseekRequest } from '../runner/gateway.mjs';
+import { run } from '../isolate/index.mjs';
+import { prepareTask } from '../tasks/index.mjs';
+
+async function temp(t) {
+  const dir = await mkdtempDisposable(path.join(tmpdir(), 'lc-gateway-'));
+  t.after(() => dir.remove());
+  return dir.path;
+}
+test('official API path and identity, no silent model fallback or redirected credentials', async t => {
+  const original = process.env.DEEPSEEK_API_KEY;
+  t.after(() => {
+    if (original == null) delete process.env.DEEPSEEK_API_KEY;
+    else process.env.DEEPSEEK_API_KEY = original;
+  });
+  const requests = [];
+  let id = 'another-model';
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    requests.push(url);
+    assert.equal(init.headers.Authorization,'Bearer offline-fixture');
+    assert.equal(init.redirect,'error');
+    return Response.json({data:[{id}]});
+  });
+  delete process.env.DEEPSEEK_API_KEY;
+  await assert.rejects(preflight(), /DEEPSEEK_API_KEY/);
+  process.env.DEEPSEEK_API_KEY = 'offline-fixture';
+  await assert.rejects(preflight(), /unavailable/);
+  assert.equal(MODEL,'deepseek-flash');
+  id = MODEL;
+  await preflight();
+  await deepseekRequest('{}', AbortSignal.timeout(1000));
+  assert.deepEqual(requests,['https://api.deepseek.com/models','https://api.deepseek.com/models',
+    'https://api.deepseek.com/chat/completions']);
+});
+
+async function broker(t, send) {
+  const ledger = new Budget(path.join(await temp(t),'requests.json'));
+  const gw = await openGateway(ledger, send);
+  t.after(() => gw.close());
+  const post = (key = gw.token, model = MODEL) => fetch(gw.url+'/chat/completions',{
+    method:'POST',headers:{authorization:'Bearer '+key},
+    body:JSON.stringify({model,stream:true,messages:[{role:'user',content:'offline'}],max_tokens:999999})
+  });
+  return {post, ledger, gw};
+}
+test('retry, cache-aware settlement, usage-less and length-limited responses share the ledger', async t => {
+  let attempts = 0;
+  const {post,ledger,gw} = await broker(t, async body => {
+    const req = JSON.parse(body);
+    assert.equal(req.max_tokens,4096);
+    assert.equal(req.thinking.type,'disabled');
+    assert.ok(req.stream_options.include_usage);
+    if (++attempts === 1) return new Response(null,{status:429});
+    const frame = {choices:[{finish_reason:attempts===2?'length':'stop'}]};
+    if (attempts===2) frame.usage = {prompt_tokens:120,prompt_cache_hit_tokens:50,
+      prompt_cache_miss_tokens:70,completion_tokens:90};
+    return new Response('data: '+JSON.stringify(frame)+'\r\n\r\ndata: [DONE]\r\n\r\n');
+  });
+  assert.equal((await post('other')).status,403);
+  assert.equal(ledger.rows.length,0);
+  assert.equal((await post()).status,429);
+  await (await post()).text();
+  await (await post()).text();
+  const [retry,valid,absent] = ledger.rows;
+  assert.equal(retry.charged,null);
+  assert.equal(valid.charged,cost(120,90,50));
+  assert.equal(absent.charged,null);
+  assert.equal(ledger.committed,retry.reserved+valid.charged+absent.reserved);
+  assert.equal(gw.state.truncated,1);
+});
+test('incomplete SSE keeps its reservation and stops subsequent requests', async t => {
+  const {post,ledger,gw} = await broker(t, async () => new Response(
+    'data: {"usage":{"prompt_tokens":50,"completion_tokens":5},"choices":[]}\n\n'));
+  await post().then(res=>res.text()).catch(()=>{});
+  assert.equal(ledger.rows[0].charged,null);
+  assert.equal(gw.state.stop,'transport');
+  assert.equal((await post()).status,403);
+  assert.equal(ledger.rows.length,1);
+});
+test('candidate VM has no host filesystem, env, network or long-running loop', async t => {
+  const cwd = await temp(t);
+  await prepareTask('cmd-01', cwd);
+  const result = await run({cwd,args:['-e', "console.log(typeof require('fs').readFileSync,typeof require('child_process').exec,typeof fetch,Object.keys(process.env).length)"]});
+  assert.equal(result.stdout.trim(),'undefined undefined undefined 0');
+  assert.equal((await run({cwd,args:['-e',"require('../verifier/cases.mjs')"]})).code,1);
+  assert.ok((await run({cwd,args:['-e','while(true){}'],timeoutMs:300})).timedOut);
+});

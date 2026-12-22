@@ -17,6 +17,21 @@ async function setup() {
   return { root, project, store, p, s };
 }
 describe('durable UI index', () => {
+  it('links a second recovery without reactivating its goal or undoing a manual stop', async()=>{
+    const {store,s}=await setup();
+    await store.replaceGoal(s.id,{id:'goal',objective:'finish',status:'active',budgetMs:1000,activeMs:220,updatedAt:'now'});
+    const first=await store.beginRun(s.id,'start','local');
+    await store.event({sessionId:s.id,runId:first.runId!,type:'settled',status:'interrupted',unexpectedExit:true});
+    expect(store.session(s.id).runs?.at(-1)?.recoverable).toBe(true);
+    const next=await store.beginRun(s.id,'resume','local',undefined,{toolAllowance:7,recovery:{resumedFrom:first.runId!,verifiedWrites:['file'],repairedWrites:[]}});
+    const reopened=new Store(store.dataDir); await reopened.init();
+    const saved=reopened.session(s.id);
+    expect(saved.runs?.at(-1)).toMatchObject({runId:next.runId,resumedFrom:first.runId,toolAllowance:7,recoverable:true});
+    expect(saved.goal).toMatchObject({status:'paused',activeMs:220});
+    const manual=await reopened.beginRun(s.id,'stop','local');
+    await reopened.event({sessionId:s.id,runId:manual.runId!,type:'settled',status:'interrupted'});
+    expect(reopened.session(s.id).runs?.at(-1)?.recoverable).toBeFalsy();
+  });
   it('creates idle sessions with durable mode defaults so a restart does not mutate them', async () => {
     const { store } = await setup();
     const idle = await store.createSession();

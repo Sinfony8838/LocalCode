@@ -2,7 +2,7 @@
 
 # LocalCode
 
-**What's new:** 0.2.12 wires `explore_codebase` to an isolated read-only subagent, restricts auto session titles to the first completed cloud run starting from the default title with 4-language support, closes remaining UI/backend i18n gaps, repairs Electron acceptance suites, and restores green Windows CI. 0.2.11 adds JS/TS post-write syntax checking, a compact repo map in the system prompt, `@`-file composer suggestions, a configurable `100`-tool-call runaway guard for cloud models, and the L4 `repo-eval/` benchmark bank (following 0.2.5–0.2.10: tiered L1–L3 benchmarks, sub-second thinking folding, structure-outline/background-command/SSRF-safe-fetch tools, project renaming, and bare-filename artifact linking). The full history is in the [changelog](CHANGELOG.md); see also the [usage guide](LocalCode/source/docs/AGENT_MODES.md) and [implementation provenance](LocalCode/source/THIRD_PARTY_NOTICES.md).
+**Source 0.2.13** adds user-triggered recovery for interrupted file edits and an optional policy for read-only delegation. The [evaluation guide](evals/README.md) covers independent behavioral checks, offline replay and cost accounting. [Demo and evidence](docs/AGENT_INTERVIEW.zh-CN.md) · [Changelog](CHANGELOG.md) · [Usage guide](LocalCode/source/docs/AGENT_MODES.md) · [Implementation provenance](LocalCode/source/THIRD_PARTY_NOTICES.md)
 
 **English** | [简体中文](README.zh-CN.md)
 
