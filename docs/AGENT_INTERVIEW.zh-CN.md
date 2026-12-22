@@ -26,7 +26,7 @@
 npm.cmd run build
 node scripts/acceptance-recovery.mjs
 # 已完成本地打包时可运行
-node scripts/acceptance-recovery.mjs "../app/releases/0.2.13/LocalCode-win32-x64/LocalCode.exe"
+node scripts/acceptance-recovery.mjs "../app/releases/0.2.14/LocalCode-win32-x64/LocalCode.exe"
 ```
 
 ## 实验记录和证据边界

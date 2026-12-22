@@ -2,7 +2,7 @@
 
 # LocalCode
 
-**Source 0.2.13** adds user-triggered recovery for interrupted file edits and an optional policy for read-only delegation. The [evaluation guide](evals/README.md) covers independent behavioral checks, offline replay and cost accounting. [Demo and evidence](docs/AGENT_INTERVIEW.zh-CN.md) · [Changelog](CHANGELOG.md) · [Usage guide](LocalCode/source/docs/AGENT_MODES.md) · [Implementation provenance](LocalCode/source/THIRD_PARTY_NOTICES.md)
+**Source 0.2.14** updates runtime dependencies and includes user-triggered recovery for interrupted file edits and an optional policy for read-only delegation. The [evaluation guide](evals/README.md) covers independent behavioral checks, offline replay and cost accounting. [Demo and evidence](docs/AGENT_INTERVIEW.zh-CN.md) · [Changelog](CHANGELOG.md) · [Usage guide](LocalCode/source/docs/AGENT_MODES.md) · [Implementation provenance](LocalCode/source/THIRD_PARTY_NOTICES.md)
 
 **English** | [简体中文](README.zh-CN.md)
 

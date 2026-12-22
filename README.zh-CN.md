@@ -8,7 +8,7 @@
 
 本仓库公开完整应用架构、源码、测试、依赖锁及一键部署脚本。
 
-**源码 0.2.13** 新增中断后的“核验并继续”和可选的只读子代理审核策略。[评测复现指南](evals/README.md)介绍两道原创任务、三组对照、独立判分和预算控制。[演示与验收结果](docs/AGENT_INTERVIEW.zh-CN.md) · [更新日志](CHANGELOG.md) · [使用说明](LocalCode/source/docs/AGENT_MODES.md) · [开源实现来源](LocalCode/source/THIRD_PARTY_NOTICES.md)
+**源码 0.2.14** 更新了运行时依赖，包含中断后的“核验并继续”和可选的只读子代理审核策略。[评测复现指南](evals/README.md)介绍两道原创任务、三组对照、独立判分和预算控制。[演示与验收结果](docs/AGENT_INTERVIEW.zh-CN.md) · [更新日志](CHANGELOG.md) · [使用说明](LocalCode/source/docs/AGENT_MODES.md) · [开源实现来源](LocalCode/source/THIRD_PARTY_NOTICES.md)
 
 “设置 → 桌宠”提供预览与自定义宠物库。通过专用 `create-desktop-pet` Skill，可在项目中使用所选聊天模型组织制作流程，并调用独立图片 API 生成、校验和预览图集，再导入为自己的桌宠。公开构建不附带第三方角色素材。详见[自定义桌宠](docs/CUSTOM_PETS.md#中文使用说明)。
 
