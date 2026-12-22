@@ -8,7 +8,8 @@ import { drive } from '../runner/drive.mjs';
 import { openGateway } from '../runner/gateway.mjs';
 
 async function temp(t) {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'lc-pilot-'));
+  // Register canonical paths, just like the desktop project picker.
+  const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'lc-pilot-')));
   t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   return dir;
 }

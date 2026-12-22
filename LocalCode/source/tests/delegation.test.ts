@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, realpath, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -12,7 +12,8 @@ let ctx: WorkspaceToolContext;
 const input = { question: 'Where is total?', scopePath: 'src' };
 const signal = new AbortController().signal;
 beforeEach(async () => {
-  root = await mkdtemp(path.join(os.tmpdir(), 'localcode-delegation-'));
+  // Windows runners can expose the temp root through an 8.3 alias.
+  root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'localcode-delegation-')));
   const workspace = workspaceContext(path.join(root, 'project'), path.join(root, 'data'));
   await mkdir(path.join(workspace.projectPath, 'src'), { recursive: true });
   await mkdir(workspace.dataDir);
@@ -22,7 +23,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   vi.unstubAllEnvs();
-  await rm(root, { recursive: true, force: true });
+  await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 function invokeTool(context: WorkspaceToolContext, tool: string, args: Record<string, unknown>) {
