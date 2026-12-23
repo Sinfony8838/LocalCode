@@ -8,17 +8,20 @@ import { collectPatch, gradePatch, gradeTask, VERIFIER_VERSION } from '../verifi
 import { drive, WORKER } from './drive.mjs';
 import { deepseekRequest, preflight } from './gateway.mjs';
 import { MODEL, MODEL_SNAPSHOT, PRICE, LIMIT, UNIT } from './budget.mjs';
+import { reviewTransport } from './resume.mjs';
 
 const mode = process.argv[2];
-const live = mode === '--live-12-cny';
+const review = mode === '--review-transport';
+const resume = mode === '--continue-12-cny';
+const live = mode === '--live-12-cny' || resume;
 const regrade = mode === '--regrade';
 if (mode === '--preflight') {
   await preflight();
   console.log('DeepSeek lists ' + MODEL + '. No inference sent.');
   process.exit(0);
 }
-if ((!live && !regrade && mode !== '--offline') || process.argv.length !== (regrade ? 4 : 3))
-  throw Error('Use --offline, --regrade <run-dir>, --preflight or --live-12-cny');
+if ((!live && !regrade && !review && mode !== '--offline') || process.argv.length !== (regrade || resume ? 4 : 3))
+  throw Error('Use --offline, --regrade <run-dir>, --preflight, --live-12-cny, --review-transport or --continue-12-cny <digest>');
 const root = fileURLToPath(new URL('../../',import.meta.url));
 const matrix = [
   ['cmd-01','solo'],['cmd-02','native'],['cmd-01','gated'],
@@ -28,20 +31,40 @@ const digest = buf => createHash('sha256').update(buf).digest('hex');
 const read = async file => JSON.parse(await readFile(file,'utf8'));
 const save = (file,value) => writeFile(file, JSON.stringify(value,null,2)+'\n',{flag:'wx',flush:true});
 const exists = file => stat(file).then(() => true, e => { if (e.code === 'ENOENT') return false; throw e; });
-const dir = regrade ? path.resolve(process.argv[3]) : path.join(root,'evals','evidence',live?'pilot-v1':'offline-' + Date.now());
+const dir = regrade ? path.resolve(process.argv[3]) : path.join(root,'evals','evidence',live || review ? 'pilot-v1':'offline-' + Date.now());
 const manifestPath = path.join(dir,'manifest.json');
+let reviewed;
 console.log(dir);
 if (!regrade) {
-  if (live) await preflight();
-  await mkdir(dir,{recursive:true});
-  const entry = { schema:1, source:live?'deepseek':'scripted', matrix, model:MODEL, expectedSnapshot:MODEL_SNAPSHOT,
+  const entry = { schema:1, source:live || review?'deepseek':'scripted', matrix, model:MODEL, expectedSnapshot:MODEL_SNAPSHOT,
     price:PRICE, cap:LIMIT/UNIT, thinking:'disabled', temperature:0.2,
     taskVersion:TASK_VERSION, verifier:VERIFIER_VERSION, upstream:UPSTREAM.commit, node:process.version,
     worker:digest(await readFile(WORKER)), toolLimit:36, context:65536, timeoutMs:360000,
     commit:execFileSync('git',['rev-parse','HEAD'],{cwd:root,encoding:'utf8'}).trim() };
-  if (!(await exists(manifestPath))) await save(manifestPath,entry);
-  const saved = await read(manifestPath);
-  if (JSON.stringify(saved)!==JSON.stringify(entry)) throw Error('Pilot configuration changed. Keep the original run intact.');
+  if (review || resume) {
+    const saved = await read(manifestPath);
+    if (JSON.stringify(saved) !== JSON.stringify({...entry,commit:saved.commit}) ||
+        !/^[a-f0-9]{40}$/.test(saved.commit)) throw Error('Pilot configuration changed');
+    // A transport repair may change the broker or CLI. No changes to the
+    // engine, tasks, scoring rules or price schedule are allowed mid-batch.
+    const changed = execFileSync('git',['diff','--name-only',saved.commit,'--'],{cwd:root,encoding:'utf8'});
+    if (changed.split(/\r?\n/).some(p => p && !/^evals\/(runner\/(gateway|pilot|resume)\.mjs|tests\/[\w.-]+\.test\.mjs|README\.md)$/.test(p)))
+      throw Error('Unexpected code change since pilot started');
+    reviewed = await reviewTransport(dir, saved, entry.commit);
+    if (review) {
+      console.log(JSON.stringify(reviewed,null,2));
+      process.exit(0);
+    }
+    if (process.argv[3] !== reviewed.digest) throw Error('Transport review mismatch');
+    await preflight();
+    await save(path.join(dir,'continuation-'+reviewed.digest+'.json'),reviewed);
+  } else {
+    if (live) await preflight();
+    await mkdir(dir,{recursive:true});
+    if (!(await exists(manifestPath))) await save(manifestPath,entry);
+    const saved = await read(manifestPath);
+    if (JSON.stringify(saved)!==JSON.stringify(entry)) throw Error('Pilot configuration changed. Keep the original run intact.');
+  }
 }
 
 const manifest = await read(manifestPath);
@@ -67,7 +90,14 @@ for (const [task,policy] of matrix) {
     replayResults.push({slot, original:prev.grade, grade, same:JSON.stringify(prev.grade)===JSON.stringify(grade)});
     continue;
   }
-  if (await exists(resultFile)) {
+  if (reviewed) {
+    const prior = reviewed.record.prefix.find(r => r.slot === slot);
+    if (prior) {
+      if (digest(await readFile(resultFile)) !== prior.result) throw Error('Preserved result changed: '+slot);
+      console.log('Preserved',slot,prior.status);
+      continue;
+    }
+  } else if (await exists(resultFile)) {
     const old = await read(resultFile);
     if (old.task !== task || old.policy !== policy || old.source !== manifest.source ||
         old.model !== MODEL || infrastructureFailure(old)) throw Error('Inspect preserved trial: '+slot);
@@ -92,7 +122,7 @@ for (const [task,policy] of matrix) {
     grade = await gradeTask(task,projectPath);
     if (grade.passed) throw Error('Cannot persist replay artifact');
   }
-  await save(resultFile,{task,policy,source:manifest.source,...report,patchSha256,grade});
+  await save(resultFile,{task,policy,source:manifest.source,continuation:reviewed?.digest,...report,patchSha256,grade});
   console.log(slot,report.status,grade.status,live?report.reservedCny:'scripted');
   if (infrastructureFailure({...report,grade})) throw Error('Infrastructure stop: '+slot);
   if (!live) {

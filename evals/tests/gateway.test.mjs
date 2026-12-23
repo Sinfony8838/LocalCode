@@ -74,6 +74,57 @@ test('retry, cache-aware settlement, usage-less and length-limited responses sha
   assert.equal(ledger.committed,retry.reserved+valid.charged+absent.reserved);
   assert.equal(gw.state.truncated,1);
 });
+const receipt = 'data: {"usage":{"prompt_tokens":50,"completion_tokens":5},"choices":[]}\r\n\r\n';
+for (const cleanupError of [false, true]) {
+  test('settles at split DONE before SDK cancellation or HTTP EOF' +
+    (cleanupError ? ' even when stream cleanup throws' : ''), async t => {
+    let attempts = 0, cancelled = false;
+    const {post,ledger,gw} = await broker(t, async (_, signal) => {
+      if (++attempts > 1) return new Response(receipt + 'data: [DONE]\n\n');
+      return new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(Buffer.from(receipt + 'data: [DO'));
+          controller.enqueue(Buffer.from('NE]\r\n\r\n'));
+          // HTTP stays open after SSE has ended, as it can on a real connection.
+          signal.addEventListener('abort', () => controller.error(signal.reason), {once:true});
+        },
+        cancel() {
+          cancelled = true;
+          if (cleanupError) throw Error('late stream cleanup');
+        }
+      }));
+    });
+    const reader = (await post()).body.getReader();
+    let body = '';
+    while (!body.includes('[DONE]')) {
+      const chunk = await reader.read();
+      assert.equal(chunk.done, false);
+      body += Buffer.from(chunk.value).toString();
+    }
+    await reader.cancel(); // SDK consumes the terminator and closes immediately.
+    assert.equal(ledger.rows[0].charged, cost(50,5));
+    assert.equal(cancelled, true);
+    assert.equal(gw.state.stop, null);
+    const next = await post();
+    assert.equal(next.status, 200);
+    assert.match(await next.text(), /\[DONE\]/);
+    assert.deepEqual(ledger.rows.map(r => r.charged), [cost(50,5), cost(50,5)]);
+    assert.equal(gw.state.stop, null);
+  });
+}
+test('upstream disconnect after a receipt but before DONE retains the hold and stops', async t => {
+  const {post,ledger,gw} = await broker(t, async () => ({
+    ok:true, status:200, body:(async function* () {
+      yield Buffer.from(receipt);
+      throw Error('connection terminated');
+    })()
+  }));
+  await post().then(res=>res.text()).catch(()=>{});
+  assert.equal(ledger.rows[0].charged,null);
+  assert.equal(gw.state.stop,'transport');
+  assert.equal((await post()).status,403);
+  assert.equal(ledger.rows.length,1);
+});
 test('incomplete SSE keeps its reservation and stops subsequent requests', async t => {
   const {post,ledger,gw} = await broker(t, async () => new Response(
     'data: {"usage":{"prompt_tokens":50,"completion_tokens":5},"choices":[]}\n\n'));

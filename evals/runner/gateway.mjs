@@ -34,6 +34,7 @@ export async function openGateway(ledger, send, privatePaths = []) {
       return reject(403, 'Invalid request');
     if (state.stop) return reject(403, state.stop);
     const abort = new AbortController();
+    let finished = false;
     active.add(abort);
     res.once('close', () => { if (!res.writableFinished) abort.abort(); });
     try {
@@ -74,7 +75,7 @@ export async function openGateway(ledger, send, privatePaths = []) {
         return reject(upstream.status, 'Provider HTTP ' + upstream.status);
       }
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
-      let pending = '', usage, done = false;
+      let pending = '', usage;
       const decoder = new TextDecoder();
       for await (const chunk of upstream.body) {
         pending += decoder.decode(chunk, { stream: true });
@@ -83,7 +84,14 @@ export async function openGateway(ledger, send, privatePaths = []) {
         for (const line of lines) {
           if (!line.startsWith('data:')) continue;
           const value = line.slice(5).trim();
-          if (value === '[DONE]') { done = true; continue; }
+          if (value === '[DONE]') {
+            // The SDK may cancel as soon as it sees this chunk, before HTTP EOF.
+            // Persist the receipt first. A missing usage frame still holds the reservation.
+            ledger.settle(id, usage);
+            res.end(chunk);
+            finished = true;
+            return;
+          }
           if (!value) continue;
           const data = JSON.parse(value);
           if (data.error) throw Error('Stream error');
@@ -92,10 +100,12 @@ export async function openGateway(ledger, send, privatePaths = []) {
         }
         res.write(chunk);
       }
-      if (!done && pending.trim() !== 'data: [DONE]') throw Error('Incomplete stream');
+      if (pending.trim() !== 'data: [DONE]') throw Error('Incomplete stream');
       ledger.settle(id, usage);
       res.end();
     } catch {
+      // Leaving for-await can reject during iterator cleanup after the SSE response ended.
+      if (finished) return;
       state.stop = 'transport';
       if (res.headersSent) res.destroy();
       else reject(502, 'Evaluation transport stopped. Check endpoint and budget ledger.');
