@@ -1,6 +1,13 @@
 # Changelog
 
-All notable changes to LocalCode are recorded here, compiled from the Git history and [docs/RELEASE_REVIEW.md](docs/RELEASE_REVIEW.md). Dates are Asia/Shanghai (UTC+8). Only versions that reached `main` are listed; intermediate candidate versions (for example 0.1.15–0.1.18 on the application-data isolation branch) are described in the release review. Only v0.2.1 and later have a GitHub Release.
+All notable changes to LocalCode are recorded here, compiled from the Git history and [docs/RELEASE_REVIEW.md](docs/RELEASE_REVIEW.md). Dates are Asia/Shanghai (UTC+8). Only versions that reached `main` are listed; intermediate candidate versions (for example 0.1.15–0.1.18 on the application-data isolation branch) are described in the release review. See [GitHub Releases](https://github.com/Sinfony8838/LocalCode/releases) for the separately published portable builds.
+
+## 0.2.15 — 2026-12-23
+
+- Added scoped search for files, directories and patterns, symbol outlines, argument diagnostics and recovery hints for repeated failures. Isolated evaluations use bounded, dependency-ranked project maps.
+- Enforced investigation scope, separated rejected calls from budgeted calls and updated duplicate detection when observed source lines change. Native delegation remains the desktop default.
+- Added an allowlisted event schema and [12 engineering tasks](evals/ENGINEERING.zh-CN.md) with control patches, paired analysis, separate validation and holdout families, and offline CI. Preserved the pilot tasks and recorded the live pilot's zero delegation requests.
+- Fixed streaming receipt settlement and added explicit review for unstarted pilot slots after a transport interruption.
 
 ## 0.2.14 — 2026-12-22
 

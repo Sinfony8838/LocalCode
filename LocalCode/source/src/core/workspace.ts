@@ -96,7 +96,7 @@ async function readBytes(ctx: WorkspaceContext, relative: string, missing = fals
 export async function readWorkspaceText(ctx: WorkspaceContext, relative: string): Promise<string> {
   return decode((await readBytes(ctx, relative))!);
 }
-export async function listWorkspaceFiles(ctx: WorkspaceContext, directory = ''): Promise<FileEntry[]> {
+export async function listWorkspaceFiles(ctx: WorkspaceContext, directory = '', limit = 500): Promise<FileEntry[]> {
   const target = await resolveWorkspacePath(ctx, directory, { directory: true });
   const { rejectProtected } = await workspaceBoundary(ctx);
   const entries = await fs.readdir(target.absolute, { withFileTypes: true });
@@ -108,14 +108,16 @@ export async function listWorkspaceFiles(ctx: WorkspaceContext, directory = ''):
       normalizeRelative(rel);
       const childAbs = path.join(target.absolute, entry.name);
       rejectProtected(childAbs);
-      if (entry.isSymbolicLink()) await resolveWorkspacePath(ctx, rel, { allowMissing: true });
+      // Automatic discovery must not follow a junction to a sibling outside
+      // the selected subtree. Explicit paths still use resolveWorkspacePath.
+      if (entry.isSymbolicLink()) continue;
       const stat = await fs.stat(childAbs);
       if (stat.isFile() && stat.nlink > 1) continue;
       if (!stat.isDirectory() && !stat.isFile()) continue;
       result.push({ path: rel, name: entry.name, directory: stat.isDirectory() });
     } catch { /* Unsafe/unreadable links are omitted from automatic discovery. */ }
   }
-  return result.sort((a, b) => Number(b.directory) - Number(a.directory) || a.name.localeCompare(b.name, 'zh-CN')).slice(0, 500);
+  return result.sort((a, b) => Number(b.directory) - Number(a.directory) || a.name.localeCompare(b.name, 'zh-CN')).slice(0, limit);
 }
 export async function walkWorkspaceFiles(ctx: WorkspaceContext, directory = '', maxFiles = 1500, maxDirs = 2000): Promise<string[]> {
   const queue = [directory]; const seen = new Set<string>(); const result: string[] = [];
@@ -125,7 +127,7 @@ export async function walkWorkspaceFiles(ctx: WorkspaceContext, directory = '', 
     const actual = (await fs.realpath(resolved.absolute)).toLowerCase();
     if (seen.has(actual)) continue;
     seen.add(actual);
-    for (const entry of await listWorkspaceFiles(ctx, dir)) {
+    for (const entry of await listWorkspaceFiles(ctx, dir, Math.max(500, maxFiles))) {
       if (entry.directory) queue.push(entry.path); else result.push(entry.path);
       if (result.length >= maxFiles) break;
     }

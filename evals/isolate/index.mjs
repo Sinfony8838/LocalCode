@@ -4,9 +4,10 @@ import path from 'node:path';
 
 // Only these files enter the WASM guest. Neither host require nor a host function
 // is injected into the candidate. Expected results stay with the parent grader.
-const files = ['index.js', ...['command', 'option', 'error', 'help', 'argument', 'suggestSimilar'].map(x => 'lib/' + x + '.js')];
-export async function run({ cwd, args, timeoutMs = 5000 }) {
+const commander = ['index.js', ...['command', 'option', 'error', 'help', 'argument', 'suggestSimilar'].map(x => 'lib/' + x + '.js')];
+export async function run({ cwd, args, timeoutMs = 5000, files = commander }) {
   async function source(name) {
+    if (!/^(?:index\.js|smoke\.cjs|lib\/[a-zA-Z0-9_-]+\.js)$/.test(name)) throw Error('Invalid module name');
     const file = path.join(cwd, name);
     const stat = await lstat(file);
     if (!stat.isFile() || stat.nlink !== 1 || stat.size > 512 * 1024) throw new Error('Invalid evaluation file: ' + name);

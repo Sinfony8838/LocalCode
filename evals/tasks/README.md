@@ -1,4 +1,8 @@
-# Commander.js 双题校准
+# 任务集与 Commander.js 先导校准
+
+[engineering-1](../ENGINEERING.zh-CN.md) 的新任务按代码家族分为开发、验证和留出三组。[清单](engineering-1.json)含固定检查数量与摘要，题目来自 [Commander](cli.mjs)、[导出](ledger.mjs)、[队列](queue.mjs) 和 [配送](dispatch.mjs)。[装配逻辑](suite.mjs)只向工作区写入故障版本和公开示例。下文两道先导题保留为回归对照，统计独立。
+
+## Commander.js 双题校准
 
 这两题在 [Commander.js v14.0.2](https://github.com/tj/commander.js/tree/0692be58103e1ea8052d5d45ab11cc02e197eea5) 上分别加入一项未正确实现的分支功能。题面和故障由本项目构造，均从同一个原版开始。题目公开后适合复现与回归。对未见任务的泛化需要另取样本，不能由两题推断。
 

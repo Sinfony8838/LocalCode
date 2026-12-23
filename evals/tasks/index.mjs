@@ -70,14 +70,19 @@ console.log('ok');
   },
 };
 
-export async function taskFiles(taskId) {
-  if (!TASK_IDS.includes(taskId)) throw Error('Unknown task');
+export async function upstreamFiles() {
   const files = new Map();
   for (const [name, hash] of Object.entries(hashes)) {
     const bytes = await readFile(new URL('./commander/' + name, import.meta.url));
     if (createHash('sha256').update(bytes).digest('hex') !== hash) throw Error('Fixture hash mismatch: ' + name);
     files.set(name, bytes.toString('utf8'));
   }
+  return files;
+}
+
+export async function taskFiles(taskId) {
+  if (!TASK_IDS.includes(taskId)) throw Error('Unknown task');
+  const files = await upstreamFiles();
   for (const [name, before, after] of tasks[taskId].edits) {
     const source = files.get(name);
     if (source.split(before).length !== 2) throw Error('Ambiguous fixture edit: ' + name);

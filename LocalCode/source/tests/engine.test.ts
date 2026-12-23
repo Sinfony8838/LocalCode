@@ -108,6 +108,21 @@ describe('AgentEngine lifecycle and approval fencing', () => {
     await f.engine.abort(); expect(await nextApproval).toBe(false); await next;
   });
 
+  it('allows a new correction after a successful call', async () => {
+    const f = fakeEngine();
+    const done = f.engine.handle(await request());
+    await vi.waitFor(()=>expect(f.sessions[0]?.started).toBe(true));
+    for (const [i,isError] of [true,false,true,false].entries()) {
+      const common = { toolCallId:String(i),toolName:'read_file' };
+      f.sessions[0].emit({type:'tool_execution_start',...common,args:{}});
+      f.sessions[0].emit({type:'tool_execution_end',...common,isError,
+        result:{content:[{type:'text', text:isError?'Validation failed for tool read_file':'ok'}]}});
+    }
+    f.sessions[0].settle();
+    await done;
+    expect(f.events.at(-1)).toMatchObject({type:'settled',status:'completed'});
+  });
+
   it('allows one schema correction and stops on the second invalid call', async () => {
     const f = fakeEngine(); const done = f.engine.handle(await request());
     await vi.waitFor(() => expect(f.sessions[0]?.started).toBe(true));

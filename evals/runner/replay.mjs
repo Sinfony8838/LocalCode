@@ -5,6 +5,10 @@ import { MODEL } from './budget.mjs';
 
 export async function replay(taskId) {
   const patch = Object.entries(await controlPatch(taskId, taskId === 'cmd-01' ? 'partial' : 'reference'));
+  return scriptedActions(patch.map(([path,content]) => ['write_file',{path,content}]), true);
+}
+
+export function scriptedActions(steps, explore = false) {
   let parentStep = 0;
   let calls = 0;
   return async raw => {
@@ -13,8 +17,8 @@ export async function replay(taskId) {
     const child = !names.includes('edit_file');
     const query = ['explore_codebase', {question: '请确认 Option 定义的位置。'}];
     const actions = [
-      ...(names.includes('explore_codebase') ? [query, query] : []),
-      ...patch.map(([path,content]) => ['write_file',{path,content}]),
+      ...(explore && names.includes('explore_codebase') ? [query, query] : []),
+      ...steps,
     ];
     const next = child
       ? (req.messages.some(m => m.role === 'tool') ? null : ['read_file',{path:'lib/option.js',maxLines:20}])

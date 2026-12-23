@@ -2,7 +2,7 @@
 
 # LocalCode
 
-**Source 0.2.14** updates runtime dependencies and includes user-triggered recovery for interrupted file edits and an optional policy for read-only delegation. The [evaluation guide](evals/README.md) covers independent behavioral checks, offline replay and cost accounting. [Demo and evidence](docs/AGENT_INTERVIEW.zh-CN.md) · [Changelog](CHANGELOG.md) · [Usage guide](LocalCode/source/docs/AGENT_MODES.md) · [Implementation provenance](LocalCode/source/THIRD_PARTY_NOTICES.md)
+**Source 0.2.15** adds file-aware search, error recovery hints, repeated failure detection and scoped read-only investigations. The [engineering evaluation guide](evals/ENGINEERING.zh-CN.md) covers 12 new tasks, three policies, redacted events and independent patch replay. The first live pilot saw zero delegation requests in four eligible trials. It provides no evidence of a winning policy. [Demo and evidence](docs/AGENT_INTERVIEW.zh-CN.md) · [Changelog](CHANGELOG.md) · [Usage guide](LocalCode/source/docs/AGENT_MODES.md) · [Implementation provenance](LocalCode/source/THIRD_PARTY_NOTICES.md)
 
 **English** | [简体中文](README.zh-CN.md)
 
@@ -184,6 +184,13 @@ flowchart LR
   Main --> Store[Local index and encrypted credentials]
   Main --> Scheduler[Provider request queue]
   Main --> Worker[One agent worker per active conversation]
+  Worker --> Policy{Delegation policy}
+  Policy -->|Native or gated| Explore[Read-only investigation]
+  Worker --> Events[Redacted run events]
+  Events --> Metrics[Paired analysis]
+  Worker -->|Evaluation workspace| Patch[Patch]
+  Patch --> Judge[QuickJS grader and replay]
+  Judge --> Metrics
   Worker --> Tools[Scoped file tools and approved PowerShell]
   Worker --> Ollama[Ollama on 127.0.0.1:11434]
   Worker --> Cloud[Optional user-configured API]

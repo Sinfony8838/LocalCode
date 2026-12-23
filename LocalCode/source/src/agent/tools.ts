@@ -6,18 +6,37 @@ import { Type, type TSchema } from 'typebox';
 import { Check } from 'typebox/value';
 import type { AgentEvent, Approval, ApprovalMode, WorkMode, AttachmentResource, QuestionItem, RunRequest } from '../shared/contracts.js';
 import { executePowerShell } from '../core/command.js';
-import { listWorkspaceFiles, normalizeRelative, readWorkspaceText, walkWorkspaceFiles, writeWorkspaceText } from '../core/workspace.js';
+import { listWorkspaceFiles, normalizeRelative, walkWorkspaceFiles, writeWorkspaceText } from '../core/workspace.js';
 import { childResource, resolveResource, type ResolvedResource } from '../core/resources.js';
 import { evaluatePermission } from '../core/permissions.js';
 import { startBackgroundCommand, pollBackgroundProcess, stopBackgroundProcess } from '../core/process-manager.js';
 import { fetchWebText } from '../core/web-fetch.js';
 import { postEditSyntaxDiagnostic } from '../core/syntax.js';
+import {
+  OUTLINE_MAX_LINE_CHARS,
+  executeWorkspaceSearch,
+  formatFileOutline,
+  retrieveCodeContext,
+} from './retrieval/index.js';
+import {
+  ToolExecutionError,
+  ToolLoopGuard,
+  appendWarningToError,
+  classifyToolError,
+  classifyToolOutcome,
+  formatActionableToolError,
+  formatArgumentValidationError,
+  isAbortError,
+  type SafeToolTelemetry,
+  type ToolResultDetails,
+} from './tool-recovery/index.js';
 
 export type ApprovalRequest = Omit<Approval, 'id' | 'runId' | 'sessionId'>;
 
 export interface WorkspaceToolContext extends WorkspaceContext {
   recoveryRuns?: string[];
   observeSource?: (file: string, line: number, content: string) => void;
+  onToolOutcome?: (outcome: SafeToolTelemetry) => void;
   delegationPolicy?: RunRequest['delegationPolicy'];
   evaluation?: boolean;
   sessionId: string;
@@ -39,35 +58,6 @@ export function canonicalToolArgs(value: unknown): string {
     .filter(([, v]) => v !== undefined)
     .sort(([a], [b]) => a.localeCompare(b));
   return '{' + entries.map(([k, v]) => JSON.stringify(k) + ':' + canonicalToolArgs(v)).join(',') + '}';
-}
-function globToRegExp(pattern: string): RegExp {
-  let out = '^';
-  for (let i = 0; i < pattern.length; i++) {
-    const c = pattern[i];
-    if (c === '*') {
-      if (pattern[i + 1] === '*') {
-        out += pattern[i + 2] === '/' ? '(?:.*/)?' : '.*';
-        i += pattern[i + 2] === '/' ? 2 : 1;
-      } else out += '[^/]*';
-    } else if (c === '?') out += '[^/]';
-    else if (c === '{') {
-      const close = pattern.indexOf('}', i);
-      if (close > i) {
-        out += '(?:' + pattern.slice(i + 1, close).split(',').map(s => s.replace(/[.+^$()|[\]\\]/g, '\\$&')).join('|') + ')';
-        i = close;
-      } else out += '\\{';
-    } else if (/[.+^$()|[\]\\]/.test(c)) out += '\\' + c;
-    else out += c;
-  }
-  return new RegExp(out + '$', 'i');
-}
-function matchesIncludePattern(displayPath: string, pattern?: string): boolean {
-  if (!pattern || !pattern.trim()) return true;
-  const normalized = displayPath.replaceAll('\\', '/');
-  const cleanPattern = pattern.trim().replaceAll('\\', '/');
-  const regex = globToRegExp(cleanPattern);
-  const baseName = normalized.split('/').pop() ?? normalized;
-  return cleanPattern.includes('/') ? regex.test(normalized) : (regex.test(baseName) || regex.test(normalized));
 }
 function lineNumberAt(text: string, offset: number): number {
   let line = 1;
@@ -127,59 +117,43 @@ export function applyTextReplacement(text: string, oldText: string, newText: str
   throw new Error(`oldText 与文件不匹配，未修改。请重新读取并使用精确文本。${hint}`);
 }
 export function extractFileOutline(filePath: string, text: string): string {
-  const lines = text.split(/\r?\n/);
-  const ext = filePath.split('.').pop()?.toLowerCase() ?? '';
-  const items: string[] = [];
-  const pattern = ext === 'md' || ext === 'mdx'
-    ? /^(#{1,6}\s+.+)$/
-    : ext === 'py'
-      ? /^(\s*(?:async\s+def|def|class)\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:\([^)]*\))?)/
-      : /^(\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function\s+[A-Za-z_$][A-Za-z0-9_$]*|class\s+[A-Za-z_$][A-Za-z0-9_$]*|interface\s+[A-Za-z_$][A-Za-z0-9_$]*|type\s+[A-Za-z_$][A-Za-z0-9_$]*|enum\s+[A-Za-z_$][A-Za-z0-9_$]*|(?:const|let|var)\s+[A-Za-z_$][A-Za-z0-9_$]*\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>))/;
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (pattern.test(line)) {
-      items.push(`L${i + 1}: ${line.trim().slice(0, 160)}`);
-      if (items.length >= 200) break;
-    }
-  }
-  if (!items.length) return `${filePath}（共 ${lines.length} 行）：未提取到顶层符号大纲，请使用 read_file 分页读取。`;
-  return `${filePath}（共 ${lines.length} 行，提取到 ${items.length} 个符号）：\n${items.join('\n')}`;
+  return formatFileOutline(filePath, text);
 }
 async function localExploreFallback(ctx: WorkspaceToolContext, resource: ResolvedResource, question: string, signal?: AbortSignal): Promise<string> {
+  ensureActive(signal);
+  try {
+    const retrieved = await retrieveCodeContext(ctx, question, {
+      scopePath: resource.displayPath || resource.relative,
+      maxFiles: 200,
+      topFiles: 6,
+      budgetChars: 3200,
+      signal,
+    });
+    if (retrieved.totalFilesIndexed > 0) {
+      return retrieved.formatted.slice(0, 3200);
+    }
+  } catch (err) {
+    if (isAbortError(err)) throw err;
+  }
   const ws = resourceWorkspace(ctx, resource.root);
   const files = await walkWorkspaceFiles(ws, resource.relative, 200);
-  const keywords = question
-    .split(/[^A-Za-z0-9_\u4e00-\u9fa5]+/)
-    .map(s => s.trim())
-    .filter(s => s.length >= 2)
-    .slice(0, 8);
-  const sections: string[] = [`探索问题：${question}`, `扫描范围：${resource.displayPath || '.'}（共发现 ${files.length} 个文件）`];
-  const matchedOutlines: string[] = [];
-  for (const file of files.slice(0, 60)) {
-    ensureActive(signal);
-    const display = childResource(resource, file);
-    try {
-      await resolveResource(ctx, display);
-      const text = await readResourceText(ctx, { ...resource, relative: file });
-      const lower = text.toLowerCase();
-      if (!keywords.length || keywords.some(k => display.toLowerCase().includes(k.toLowerCase()) || lower.includes(k.toLowerCase()))) {
-        matchedOutlines.push(extractFileOutline(display, text));
-      }
-      if (matchedOutlines.length >= 12) break;
-    } catch { /* ignore unreadable files */ }
-  }
-  if (matchedOutlines.length) {
-    sections.push('关键文件与符号大纲：\n' + matchedOutlines.join('\n\n'));
-  } else {
-    sections.push('目录文件列表：\n' + files.slice(0, 50).map(f => childResource(resource, f)).join('\n'));
-  }
+  const sections: string[] = [
+    `探索问题：${question}`,
+    `扫描范围：${resource.displayPath || '.'}（共发现 ${files.length} 个文件）`,
+    '目录文件列表：\n' + files.slice(0, 50).map(f => childResource(resource, f)).join('\n'),
+  ];
   return sections.join('\n\n').slice(0, 3200);
 }
 function ensureActive(signal?: AbortSignal) { if (signal?.aborted) { const error = new Error('任务已取消，工具未执行。'); error.name = 'AbortError'; throw error; } }
 function defineTool<T extends TSchema>(tool: ToolDefinition<T>): ToolDefinition { return tool as ToolDefinition; }
+function isCompleteLineAt(visible: string, rendered: string, offset: number): boolean {
+  if (offset < 0 || !visible.startsWith(rendered, offset)) return false;
+  const end = offset + rendered.length;
+  return end === visible.length || visible[end] === '\n';
+}
 const MUTATION_TOOLS = ['edit_file', 'write_file', 'powershell', 'start_background_command', 'poll_process_output', 'stop_process'];
 export const EVALUATION_TOOLS = new Set(['list_files', 'read_file', 'read_outline', 'search', 'edit_file', 'write_file', 'explore_codebase']);
-function createConversationTools(ctx: WorkspaceToolContext, begin: (name: string, args: unknown, signal?: AbortSignal) => void, result: (text: string) => { content: { type: 'text'; text: string }[]; details: { fullOutput: string } }): ToolDefinition[] {
+function createConversationTools(ctx: WorkspaceToolContext, begin: (name: string, args: unknown, signal?: AbortSignal) => void, result: (text: string, extra?: Partial<ToolResultDetails>) => { content: { type: 'text'; text: string }[]; details: ToolResultDetails }): ToolDefinition[] {
   const tools: ToolDefinition[] = [];
   if (ctx.workMode === 'plan') tools.push(
     defineTool({ name: 'ask_question', label: '确认方案', description: 'Ask 1–3 questions that materially change the plan. Options are suggestions; free-text answers are supported. Wait for user answers.', executionMode: 'sequential',
@@ -213,6 +187,7 @@ export function createWorkspaceTools(ctx: WorkspaceToolContext): ToolDefinition[
     if (decision.action === 'deny') throw new Error(decision.reason || '当前权限不允许此操作。');
     if (decision.action === 'ask' && !await ctx.requestApproval({ kind, resource: resource.absolute, toolCallId, permissionKey: decision.permissionKey,
       command: command ?? `${kind === 'write' ? '写入' : '读取'} ${resource.absolute}`, cwd, preview: preview?.slice(0, 12000), reason: decision.reason }, signal)) {
+      ensureActive(signal);
       throw new Error('用户拒绝了该操作，未执行。不要绕过拒绝或改写后自动重试。');
     }
     ensureActive(signal);
@@ -227,53 +202,78 @@ export function createWorkspaceTools(ctx: WorkspaceToolContext): ToolDefinition[
     if (checked.absolute !== resource.absolute) throw new Error('审批后资源路径发生变化，操作未执行。');
     ensureActive(signal); return checked;
   };
-  const result = (text: string, extra: Record<string, unknown> = {}) => ({
-    content: [{ type: 'text' as const, text: text.length > ctx.maxResultChars ? text.slice(0, Math.max(0, ctx.maxResultChars - 100)) + '\n[已按模型上下文预算截断；请缩小范围或分页读取。]' : text }],
-    details: { fullOutput: text.slice(0, 1024 * 1024), ...extra },
-  });
+  const result = (text: string, extra: Partial<ToolResultDetails> = {}) => {
+    const truncatedByChars = text.length > ctx.maxResultChars;
+    const visibleText = truncatedByChars
+      ? text.slice(0, Math.max(0, ctx.maxResultChars - 100)) + '\n[已按模型上下文预算截断；请缩小范围或分页读取。]'
+      : text;
+    const details: ToolResultDetails = {
+      code: extra.code ?? 'ok',
+      empty: extra.empty ?? false,
+      ...extra,
+      truncated: Boolean(extra.truncated) || truncatedByChars,
+      fullOutput: text.slice(0, 1024 * 1024),
+    };
+    return {
+      content: [{ type: 'text' as const, text: visibleText }],
+      details,
+    };
+  };
   const changed = () => ctx.emit({ type: 'changes_updated', runId: ctx.runId, sessionId: ctx.sessionId });
   // The SDK's default TSchema resolves params to unknown; schemas are checked at
   // this boundary even when a caller bypasses the SDK's own validator.
   const tools: ToolDefinition[] = [
     defineTool({
-      name: 'list_files', label: '浏览目录', description: 'List files using a project-relative path, an approved absolute path, or a read-only attachment:<id> directory. Hidden dependency/build/model directories are excluded.', executionMode: 'sequential',
+      name: 'list_files', label: '浏览目录', description: 'List files in a directory using a project-relative path (omit or "." for project root), an approved absolute directory, or a read-only attachment:<id> folder. Hidden dependency/build/model directories are excluded.', executionMode: 'sequential',
       parameters: Type.Object({ path: Type.Optional(Type.String({ maxLength: 500 })), recursive: Type.Optional(Type.Boolean()) }, { additionalProperties: false }),
       async execute(_id, args, signal) {
         begin('list_files', args, signal);
         const directory = typeof args.path === 'string' ? args.path : '';
-        if (!directory && !ctx.projectPath) return result((ctx.attachments ?? []).filter(a => a.kind !== 'image').map(a => `${a.kind === 'folder' ? '[目录]' : '[文件]'} attachment:${a.id} (${a.name})`).join('\n') || '没有可读取的附件。');
+        if (!directory && !ctx.projectPath) {
+          const text = (ctx.attachments ?? []).filter(a => a.kind !== 'image').map(a => `${a.kind === 'folder' ? '[目录]' : '[文件]'} attachment:${a.id} (${a.name})`).join('\n');
+          return result(text || '没有可读取的附件。', { empty: !text });
+        }
         const resource = await resolve(directory, { directory: true }, _id, signal);
         if (args.recursive) {
           const found = await walkWorkspaceFiles(resourceWorkspace(ctx, resource.root), resource.relative, 500);
           const entries = []; for (const file of found) { try { await resolveResource(ctx, childResource(resource, file)); entries.push(file); } catch { /* Private data and unsafe paths are omitted. */ } }
           ensureActive(signal);
-          return result(entries.map(entry => childResource(resource, entry)).join('\n') + (entries.length >= 500 ? '\n[最多返回 500 个文件，请缩小目录范围。]' : '') || '目录中没有可读取的文件。');
+          return result(
+            entries.map(entry => childResource(resource, entry)).join('\n') + (entries.length >= 500 ? '\n[最多返回 500 个文件，请缩小目录范围。]' : '') || '目录中没有可读取的文件。',
+            { empty: entries.length === 0, truncated: entries.length >= 500, scannedFiles: entries.length },
+          );
         }
         const found = await listWorkspaceFiles(resourceWorkspace(ctx, resource.root), resource.relative);
         const entries = []; for (const entry of found) { try { await resolveResource(ctx, childResource(resource, entry.path), { directory: entry.directory }); entries.push(entry); } catch { /* Private data and unsafe paths are omitted. */ } }
         ensureActive(signal);
-        return result(entries.map(entry => `${entry.directory ? '[目录]' : '[文件]'} ${childResource(resource, entry.path)}`).join('\n') || '目录为空。');
+        return result(
+          entries.map(entry => `${entry.directory ? '[目录]' : '[文件]'} ${childResource(resource, entry.path)}`).join('\n') || '目录为空。',
+          { empty: entries.length === 0 },
+        );
       },
     }),
     defineTool({
-      name: 'read_file', label: '读取文件', description: 'Read a UTF-8 file by line range using a project-relative path, an approved absolute path, or a read-only attachment:<id> reference. Start at line 1; read more pages if truncated.', executionMode: 'sequential',
+      name: 'read_file', label: '读取文件', description: 'Read a UTF-8 file by line range using a project-relative path, an approved absolute path, or a read-only attachment:<id> reference. Parameters: path (required), startLine (1-based integer, default 1), maxLines (integer 1..200, default 100; do not pass endLine). Read more pages if truncated.', executionMode: 'sequential',
       parameters: Type.Object({ path: Type.String({ minLength: 1, maxLength: 500 }), startLine: Type.Optional(Type.Integer({ minimum: 1 })), maxLines: Type.Optional(Type.Integer({ minimum: 1, maximum: 200 })) }, { additionalProperties: false }),
       async execute(_id, args, signal) {
         begin('read_file', args, signal);
         const resource = await resolve(args.path as string, {}, _id, signal);
         const text = await readResourceText(ctx, resource); ensureActive(signal);
         const lines = text.split(/\r?\n/); const start = (args.startLine as number | undefined) ?? 1; const count = (args.maxLines as number | undefined) ?? 100;
-        if (start > lines.length) return result(`文件共 ${lines.length} 行，起始行超出范围。`);
+        if (start > lines.length) {
+          return result(`文件共 ${lines.length} 行，起始行 ${start} 超出范围。请将 startLine 设为 1..${Math.max(1, lines.length)}。`, { empty: true });
+        }
         const selected = lines.slice(start - 1, start - 1 + count).map((line, index) => `${start + index}: ${line}`).join('\n');
         const header = `${args.path}（共 ${lines.length} 行）\n`;
-        const output = result(`${header}${selected}${start - 1 + count < lines.length ? `\n[还有更多内容；下一页从 ${start + count} 行开始。]` : ''}`);
+        const hasMore = start - 1 + count < lines.length;
+        const output = result(`${header}${selected}${hasMore ? `\n[还有更多内容；下一页从 ${start + count} 行开始。]` : ''}`, { truncated: hasMore });
         if (ctx.observeSource && resource.inWorkspace && !resource.attachment) {
           const visible = output.content[0].text;
           let offset = header.length;
           for (let number = start; number < start + count && number <= lines.length; number++) {
             const line = lines[number - 1];
             const rendered = `${number}: ${line}`;
-            if (!visible.startsWith(rendered, offset)) break;
+            if (!isCompleteLineAt(visible, rendered, offset)) break;
             ctx.observeSource(resource.relative, number, line);
             offset += rendered.length + 1;
           }
@@ -282,25 +282,41 @@ export function createWorkspaceTools(ctx: WorkspaceToolContext): ToolDefinition[
       },
     }),
     defineTool({
-      name: 'read_outline', label: '文件大纲', description: 'Extract top-level symbols (functions, classes, interfaces, types, exports, or markdown headings) with 1-based line numbers before reading specific line ranges with read_file.', executionMode: 'sequential',
+      name: 'read_outline', label: '文件大纲', description: 'Extract code symbols (classes, class methods, functions, interfaces, types, exports, JSON keys, or markdown headings) with 1-based line numbers from a single file before reading specific line ranges with read_file.', executionMode: 'sequential',
       parameters: Type.Object({ path: Type.String({ minLength: 1, maxLength: 500 }) }, { additionalProperties: false }),
       async execute(_id, args, signal) {
         begin('read_outline', args, signal);
         const resource = await resolve(args.path as string, {}, _id, signal);
         const text = await readResourceText(ctx, resource); ensureActive(signal);
-        const output = result(extractFileOutline(String(args.path), text));
+        const outline = extractFileOutline(String(args.path), text);
+        const output = result(outline, { empty: outline.includes('未提取到顶层符号大纲') });
         if (ctx.observeSource && resource.inWorkspace && !resource.attachment) {
           const lines = text.split(/\r?\n/);
-          for (const match of output.content[0].text.matchAll(/\nL(\d+): (.+)/g)) {
-            const number = Number(match[1]);
-            if (lines[number - 1]?.trim().slice(0, 160) === match[2]) ctx.observeSource(resource.relative, number, lines[number - 1]);
+          const visible = output.content[0].text;
+          let cursor = 0;
+          for (const line of visible.split('\n')) {
+            const m = /^L(\d+): (.+)$/.exec(line);
+            if (m) {
+              const number = Number(m[1]);
+              const raw = lines[number - 1];
+              // Record provenance ONLY when the full trimmed source line was shown without truncation.
+              if (
+                raw !== undefined &&
+                raw.trim().length <= OUTLINE_MAX_LINE_CHARS &&
+                raw.trim() === m[2] &&
+                isCompleteLineAt(visible, line, cursor)
+              ) {
+                ctx.observeSource(resource.relative, number, raw);
+              }
+            }
+            cursor += line.length + 1;
           }
         }
         return output;
       },
     }),
     defineTool({
-      name: 'search', label: '搜索代码', description: 'Search text, regex, or file paths in the project, an approved absolute path, or a read-only attachment:<id> reference. Supports regex (isRegex), glob filter (includePattern, e.g. "*.ts"), and context lines (contextLines).', executionMode: 'sequential',
+      name: 'search', label: '搜索代码', description: 'Search text, regex, or file paths inside a directory, a single file, an approved absolute path, or a read-only attachment:<id>. Omit path to search the project root. Parameters: query (required), path (optional directory or file), mode ("content"|"path"), isRegex, caseSensitive, includePattern (glob e.g. "*.ts"), contextLines (0..5), maxResults (1..200).', executionMode: 'sequential',
       parameters: Type.Object({
         query: Type.String({ minLength: 1, maxLength: 500 }),
         path: Type.Optional(Type.String({ maxLength: 500 })),
@@ -313,68 +329,30 @@ export function createWorkspaceTools(ctx: WorkspaceToolContext): ToolDefinition[
       }, { additionalProperties: false }),
       async execute(_id, args, signal) {
         begin('search', args, signal);
-        const input = String(args.path ?? ''); const attachment = ctx.attachments?.find(a => input === `attachment:${a.id}` && a.kind === 'text');
-        const resource = await resolve(input, { directory: !attachment }, _id, signal);
-        const rawQuery = String(args.query);
-        const caseSensitive = Boolean(args.caseSensitive);
-        const isRegex = Boolean(args.isRegex);
-        const contextLines = Number(args.contextLines ?? 0);
-        const maxResults = Number(args.maxResults ?? 50);
-        const includePattern = typeof args.includePattern === 'string' ? args.includePattern : undefined;
-        let regex: RegExp | undefined;
-        if (isRegex) {
-          try { regex = new RegExp(rawQuery, caseSensitive ? '' : 'i'); }
-          catch (err) { throw new Error(`正则表达式无效：${(err as Error).message}`); }
-        }
-        const needle = caseSensitive ? rawQuery : rawQuery.toLowerCase();
-        const matchText = (line: string) => {
-          const bounded = line.length > 10_000 ? line.slice(0, 10_000) : line;
-          return regex ? regex.test(bounded) : (caseSensitive ? bounded.includes(needle) : bounded.toLowerCase().includes(needle));
-        };
-        const entries = attachment ? [resource.relative] : await walkWorkspaceFiles(resourceWorkspace(ctx, resource.root), resource.relative, 5000);
-        const hits: string[] = [];
-        let hitOffset = 0;
-        const matches: { file: string; number: number; line: string; rendered: string; offset: number }[] = [];
-        for (const file of entries) {
-          ensureActive(signal);
-          const display = attachment ? resource.displayPath : childResource(resource, file);
-          if (!matchesIncludePattern(display, includePattern)) continue;
-          try { await resolveResource(ctx, display); } catch { continue; }
-          if (args.mode === 'path') {
-            if (matchText(display)) hits.push(display);
-          } else {
-            try {
-              const text = await readResourceText(ctx, { ...resource, relative: file });
-              const lines = text.split(/\r?\n/);
-              for (let index = 0; index < lines.length; index++) {
-                if (matchText(lines[index])) {
-                  const rendered = `${display}:${index + 1}: ${lines[index].slice(0, 300)}`;
-                  if (contextLines > 0) {
-                    const start = Math.max(0, index - contextLines);
-                    const end = Math.min(lines.length - 1, index + contextLines);
-                    const block: string[] = [];
-                    for (let k = start; k <= end; k++) {
-                      block.push(`${display}:${k + 1}${k === index ? ':' : '-'} ${lines[k].slice(0, 300)}`);
-                    }
-                    hits.push(block.join('\n'));
-                  } else {
-                    hits.push(rendered);
-                  }
-                  const hit = hits[hits.length - 1];
-                  if (ctx.observeSource && resource.inWorkspace && !resource.attachment && hitOffset < ctx.maxResultChars) {
-                    matches.push({ file, number: index + 1, line: lines[index], rendered, offset: hitOffset + hit.indexOf(rendered) });
-                  }
-                  hitOffset += hit.length + 1;
-                  if (hits.length >= maxResults) break;
-                }
-              }
-            } catch { /* Binary, large, inaccessible, and unsafe files are excluded. */ }
+        if (ctx.evaluation) normalizeRelative(args.path ?? '', true);
+        const searchOutcome = await executeWorkspaceSearch(
+          ctx,
+          {
+            query: String(args.query),
+            path: typeof args.path === 'string' ? args.path : undefined,
+            mode: args.mode as 'content' | 'path' | undefined,
+            isRegex: Boolean(args.isRegex),
+            caseSensitive: Boolean(args.caseSensitive),
+            includePattern: typeof args.includePattern === 'string' ? args.includePattern : undefined,
+            contextLines: args.contextLines as number | undefined,
+            maxResults: args.maxResults as number | undefined,
+          },
+          { toolCallId: _id, signal, ensureActive, resolve },
+        );
+        const output = result(searchOutcome.text, searchOutcome.details);
+        if (ctx.observeSource && searchOutcome.observedLines.length) {
+          const visible = output.content[0].text;
+          for (const item of searchOutcome.observedLines) {
+            // Only observe complete, untruncated lines actually visible in the final output.
+            if (item.complete && isCompleteLineAt(visible, item.rendered, item.offset)) {
+              ctx.observeSource(item.file, item.number, item.line);
+            }
           }
-          if (hits.length >= maxResults) break;
-        }
-        const output = result(hits.join('\n') + (hits.length >= maxResults || entries.length >= 5000 ? '\n[搜索达到结果/扫描上限，请缩小范围。]' : '') || '未找到匹配项。');
-        for (const match of matches) {
-          if (output.content[0].text.startsWith(match.rendered, match.offset)) ctx.observeSource?.(match.file, match.number, match.line);
         }
         return output;
       },
@@ -388,7 +366,11 @@ export function createWorkspaceTools(ctx: WorkspaceToolContext): ToolDefinition[
       async execute(_id, args, signal) {
         begin('explore_codebase', args, signal);
         const scopeInput = typeof args.scopePath === 'string' ? args.scopePath : '';
+        if (ctx.exploreCodebase) normalizeRelative(scopeInput, true);
         const resource = await resolve(scopeInput, { directory: true }, _id, signal);
+        if (ctx.exploreCodebase && (!resource.inWorkspace || resource.attachment)) {
+          throw new ToolExecutionError('permission_denied', '只读探索范围必须是项目内目录。');
+        }
         const question = String(args.question).trim();
         const summary = ctx.exploreCodebase
           ? await ctx.exploreCodebase({ question, scopePath: resource.relative }, signal)
@@ -417,6 +399,7 @@ export function createWorkspaceTools(ctx: WorkspaceToolContext): ToolDefinition[
             cwd: ctx.projectPath || '.',
             reason: '请求批准模式下访问外部 HTTPS 网页需要批准。',
           }, signal);
+          ensureActive(signal);
           if (!approved) throw new Error('用户拒绝了该操作，未执行。不要绕过拒绝或改写后自动重试。');
         }
         ensureActive(signal);
@@ -446,7 +429,9 @@ export function createWorkspaceTools(ctx: WorkspaceToolContext): ToolDefinition[
             hunks.push({ oldText: String(item.oldText), newText: String(item.newText) });
           }
         }
-        if (!hunks.length) throw new Error('工具 edit_file 的参数无效，未执行。请提供 oldText/newText 或 edits 列表。');
+        if (!hunks.length) {
+          throw new ToolExecutionError('invalid_arguments', '工具 edit_file 的参数无效，未执行。请提供 oldText/newText 或 edits 列表。');
+        }
         const resource = await resolve(args.path as string, {}, _id, signal);
         const text = await readResourceText(ctx, resource);
         let updated = text;
@@ -545,8 +530,7 @@ export function createWorkspaceTools(ctx: WorkspaceToolContext): ToolDefinition[
     }),
   ];
   tools.push(...createConversationTools(ctx, begin, result));
-  let lastCallKey = '';
-  let repeatCount = 0;
+  const loopGuard = new ToolLoopGuard();
   return tools
     .filter(tool => {
       if (ctx.evaluation && !EVALUATION_TOOLS.has(tool.name)) return false;
@@ -559,28 +543,72 @@ export function createWorkspaceTools(ctx: WorkspaceToolContext): ToolDefinition[
       ...tool,
       async execute(id, args, signal, update, context) {
         ensureActive(signal);
-        if (!Check(tool.parameters, args)) throw new Error(`工具 ${tool.name} 的参数无效，未执行。请按声明的参数格式纠正。`);
-        if (tool.name !== 'poll_process_output') {
-          const callKey = `${tool.name}:${canonicalToolArgs(args)}`;
-          if (callKey === lastCallKey) {
-            repeatCount += 1;
-          } else {
-            lastCallKey = callKey;
-            repeatCount = 1;
-          }
-          if (repeatCount >= 5) {
-            throw new Error(`检测到连续 ${repeatCount} 次完全相同的工具调用（${tool.name}），已触发死循环熔断。请更换排查方法或直接汇报当前进展。`);
-          }
+        if (!Check(tool.parameters, args)) {
+          const message = formatArgumentValidationError(tool.name, tool.parameters, args, 'tools');
+          ctx.onToolOutcome?.({
+            toolCallId: id,
+            toolName: tool.name,
+            ok: false,
+            code: 'invalid_arguments',
+            errorCode: 'invalid_arguments',
+          });
+          throw new ToolExecutionError('invalid_arguments', message);
         }
-        const out = await tool.execute(id, args, signal, update, context);
-        if (tool.name === 'edit_file' || tool.name === 'write_file') {
-          lastCallKey = '';
-          repeatCount = 0;
-        } else if (repeatCount >= 3 && Array.isArray(out.content) && out.content[0]?.type === 'text') {
-          const warning = `\n<loop-warning>检测到连续 ${repeatCount} 次重复调用 ${tool.name} 且参数完全相同，请立即更换排查策略或读取其他区域。</loop-warning>`;
-          out.content[0].text += warning;
+        const callKey = tool.name + ':' + createHash('sha256').update(canonicalToolArgs(args)).digest('hex');
+        try {
+          loopGuard.beforeCall(tool.name, callKey);
+        } catch (breakerError) {
+          const code = classifyToolError(breakerError);
+          ctx.onToolOutcome?.({
+            toolCallId: id,
+            toolName: tool.name,
+            ok: false,
+            code,
+            errorCode: code,
+            repeatCount: loopGuard.getStats().consecutiveRepeats,
+          });
+          throw breakerError;
         }
-        return out;
+        try {
+          const out = await tool.execute(id, args, signal, update, context);
+          const outcome = classifyToolOutcome(tool.name, false, out);
+          const { warning, repeatCount } = loopGuard.afterSuccess(tool.name, callKey, outcome.code);
+          if (warning && Array.isArray(out.content) && out.content[0]?.type === 'text') {
+            out.content[0].text += warning;
+          }
+          const details = (out.details ?? {}) as Partial<ToolResultDetails>;
+          ctx.onToolOutcome?.({
+            toolCallId: id,
+            toolName: tool.name,
+            ok: true,
+            code: outcome.code,
+            empty: outcome.empty,
+            truncated: details.truncated,
+            matchCount: details.matchCount,
+            scannedFiles: details.scannedFiles,
+            repeatCount,
+          });
+          return out;
+        } catch (rawError) {
+          const formatted = formatActionableToolError(tool.name, rawError);
+          const errorCode = classifyToolError(formatted);
+          let warning: string | undefined;
+          let failCount = 1;
+          if (errorCode !== 'cancelled' && errorCode !== 'budget_exhausted') {
+            const tracked = loopGuard.afterFailure(tool.name, callKey, errorCode);
+            warning = tracked.warning;
+            failCount = tracked.failCount;
+          }
+          ctx.onToolOutcome?.({
+            toolCallId: id,
+            toolName: tool.name,
+            ok: false,
+            code: errorCode,
+            errorCode,
+            repeatCount: failCount,
+          });
+          throw warning ? appendWarningToError(formatted, warning) : formatted;
+        }
       },
     }));
 }

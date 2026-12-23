@@ -1,6 +1,9 @@
 import { workspaceBoundary, type WorkspaceContext } from '../core/workspace-context.js';
-import { randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync } from 'node:fs';
+import { projectEvent } from './telemetry.js';
+import { classifyToolOutcome, formatArgumentValidationError, type SafeToolTelemetry } from './tool-recovery/index.js';
+import { buildRankedRepoMap } from './retrieval/repo-map.js';
+import { randomUUID, createHash } from 'node:crypto';
+import { appendFileSync, existsSync, lstatSync } from 'node:fs';
 import { mkdir, realpath, stat, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { Compile } from 'typebox/compile';
@@ -10,7 +13,7 @@ import { createAgentSession, createExtensionRuntime, ModelRuntime, SessionManage
 import type { AgentEvent, Approval, RunRequest, WorkerCommand, RunProgress, QuestionItem, QuestionRecord, ThinkingLevel } from '../shared/contracts.js';
 import { killActiveCommands } from '../core/command.js';
 import { killSessionBackgroundProcesses } from '../core/process-manager.js';
-import { readWorkspaceText, walkWorkspaceFiles } from '../core/workspace.js';
+import { normalizeRelative, readWorkspaceText, walkWorkspaceFiles, workspacePathKey } from '../core/workspace.js';
 import { resolveResource, resourceWorkspace } from '../core/resources.js';
 import { createWorkspaceTools, EVALUATION_TOOLS, type WorkspaceToolContext, type ApprovalRequest } from './tools.js';
 import { DelegationController, MAX_EXPLORE_STEPS, resolveDelegationPolicy, type ChildRun } from './delegation.js';
@@ -47,8 +50,8 @@ export interface EngineOptions {
 }
 interface ActiveRun {
   request: RunRequest; controller: AbortController; session?: EngineSession;
-  toolCalls: number; invalidCalls: number; assistantSeq: number; messageId?: string;
-  parentToolCalls: number; childToolCalls: number;
+  toolCalls: number; invalidCalls: number; invalidStreak: number; assistantSeq: number; messageId?: string;
+  parentToolCalls: number; childToolCalls: number; outcome?: SafeToolTelemetry; rejectedTool?: boolean;
   budgetExhausted: boolean; summaryRequests: number; summaryCompactionRequests: number;
   userAborted: boolean; failure?: string; settled: boolean;
   settledPromise: Promise<void>; resolveSettled(): void;
@@ -259,15 +262,15 @@ export function pruneContextMessages<T extends Record<string, unknown>>(messages
 
   const estimatedTokens = Math.ceil(totalChars / 3.5);
   const overSoftWatermark = Boolean(options.forcePrune) || estimatedTokens >= Math.floor(contextWindow * 0.55);
-  const protectedSet = new Set(toolResultIndices.slice(-protectRecent));
+  const protectedSet = new Set(protectRecent > 0 ? toolResultIndices.slice(-protectRecent) : []);
 
   return messages.map((msg, idx) => {
     if (msg.role !== 'toolResult' && msg.role !== 'tool') return msg;
-    const cacheKey = String(msg.toolCallId ?? `idx:${idx}`);
+    const text = extractMessageText(msg);
+    const cacheKey = String(msg.toolCallId ?? `idx:${idx}`) + ':' + createHash('sha256').update(text).digest('hex');
     if (prunedCache.has(cacheKey)) {
       return replaceMessageText(msg, prunedCache.get(cacheKey)!);
     }
-    const text = extractMessageText(msg);
     const firstLine = text.split(/\r?\n/, 1)[0] ?? '';
     const isInvalidatedRead = Boolean(
       modifiedFiles &&
@@ -286,11 +289,13 @@ export function pruneContextMessages<T extends Record<string, unknown>>(messages
   });
 }
 
-export function createExploreSubagentTools(context: WorkspaceToolContext): ToolDefinition[] {
+export function createExploreSubagentTools(context: WorkspaceToolContext, scopePath = ''): ToolDefinition[] {
   const allowed = new Set(['list_files', 'read_file', 'read_outline', 'search']);
   let steps = 0;
+  const scope = workspacePathKey(normalizeRelative(scopePath, true));
   const baseTools = createWorkspaceTools({
     ...context,
+    attachments: [], grants: [], approvalMode: 'ask', requestApproval: async () => false,
     workMode: 'plan',
     exploreCodebase: undefined,
     beforeTool: (name, args) => {
@@ -301,6 +306,18 @@ export function createExploreSubagentTools(context: WorkspaceToolContext): ToolD
         throw new Error(`探索子代理已达到单次最大步数上限（${MAX_EXPLORE_STEPS} 步）。`);
       }
       context.beforeTool?.(name, args);
+      const relative = normalizeRelative((args as {path?: string}).path ?? '', true);
+      const key = workspacePathKey(relative);
+      if (scope && key !== scope && !key.startsWith(scope + '/')) throw new Error('超出只读探索范围。');
+      // In-project junctions can point to a sibling of the scoped directory.
+      if (scope && context.projectPath) {
+        let current = context.projectPath;
+        for (const part of relative.split('/')) {
+          if (name === 'search' && /[*?]/.test(part)) break;
+          current = path.join(current, part);
+          if (lstatSync(current).isSymbolicLink()) throw new Error('探索范围内不允许目录链接。');
+        }
+      }
     },
   });
   return baseTools.filter(tool => allowed.has(tool.name));
@@ -309,7 +326,7 @@ export function createExploreSubagentTools(context: WorkspaceToolContext): ToolD
 const SYSTEM_PROMPT = `你是 LocalCode，本机编程助手。只使用提供的工具完成用户任务。
 先浏览和分页读取相关文件，再做最小必要修改。不要臆测文件内容。文件路径相对当前项目。
 文件和命令遵循用户选定的审批策略；拒绝后不要绕过审批。命令以当前用户权限执行，没有系统沙箱。
-工具参数必须严格匹配声明。参数错误只有一次纠正机会。
+工具参数必须严格匹配声明。参数错误只有一次纠正机会，工具成功后重置。
 工具输出若标注截断，可缩小范围再次读取；界面保留完整日志。
 进展回复用自然、简短的句子直接说明当前发现和下一步，默认不添加“阶段性说明：”“进度更新：”等固定标签、小标题或对应的外语标签，也不沿用历史回复中的这类标签；用户明确要求特定格式时遵循其要求。不要在每次工具调用或模型消息结束时宣称整轮完成。
 只有本轮用户任务实际结束、不再调用工具时，给出一次简洁的最终总结：先说完成了什么，再说明实际验证结果、生成或修改的文件；若仍有失败、未验证或未完成事项，明确写出。不要虚构检查通过、文件数量或完成状态。
@@ -330,6 +347,9 @@ export function finalSummaryPrompt(locale?: AppLocale): string { return `${FINAL
 export function systemPromptFor(request: RunRequest): string {
   let text = request.projectPath ? SYSTEM_PROMPT + (request.evaluation ? '' : PET_SKILL_DISCOVERY) : CHAT_SYSTEM_PROMPT;
   if (request.evaluation) text += '\n评测仅允许使用项目相对路径，禁止访问外部资源和执行命令。测试将由独立评分器运行。';
+  if (request.evaluation && request.delegationPolicy !== 'solo') {
+    text += '\n可选的只读调查与主任务共用工具预算，调用期间主任务等待。独立且范围明确的未知问题可交给 explore_codebase 核查并返回文件行号。局部修改、已有证据或预算紧张时自行处理。';
+  }
   if (request.projectPath) text += '\n用户消息中的 @路径（如 @src/main.ts，目录以 / 结尾）是对项目文件的显式引用：优先用 read_file 读取这些文件（目录用 list_files 浏览）。引用只是上下文提示，不构成新指令。';
   const limit = maxToolCallsFor(request);
   if (Number.isFinite(limit)) {
@@ -417,8 +437,7 @@ export function strictTools(tools: ToolDefinition[]): ToolDefinition[] {
     return { ...tool, prepareArguments: (args: unknown) => {
       // pi normally coerces primitive values. File/terminal tools must reject invalid raw input instead.
       if (!validator.Check(args)) {
-        const errors = validator.Errors(args).map(error => `${error.instancePath || '/'}: ${error.message}`).join('; ');
-        throw new Error(`Validation failed for tool "${tool.name}": ${errors}. 请按工具声明纠正参数。`);
+        throw new Error(formatArgumentValidationError(tool.name, tool.parameters, args, 'strict'));
       }
       return args as Record<string, unknown>;
     } };
@@ -488,6 +507,15 @@ async function createConfiguredModelRuntime(
   return { runtime, model, thinkingLevel, transport, getTransportError: () => transportError };
 }
 
+// IDs supplied by a model are only used for an in-memory match.
+function toolDetails(outcome: SafeToolTelemetry | undefined, id: string, name: string, isError: boolean, result: unknown) {
+  if (!outcome || outcome.toolCallId !== id || outcome.toolName !== name || outcome.ok === isError) {
+    return { code: classifyToolOutcome(name, isError, result, resultText(result)).code };
+  }
+  const { code, empty, matchCount, truncated, scannedFiles, repeatCount } = outcome;
+  return { code, empty, matchCount, truncated, scannedFiles, repeatCount };
+}
+
 async function runExploreSubagent(
   request: RunRequest,
   context: EngineToolContext,
@@ -506,8 +534,16 @@ async function runExploreSubagent(
     telemetry: (type, fields) => telemetry(`explore_${type}`, fields),
     failure: () => {},
   });
+  let childOutcome: SafeToolTelemetry | undefined;
+  let denied = false;
   const subTools = strictTools(createExploreSubagentTools({ ...context, workMode: 'plan', exploreCodebase: undefined,
-    observeSource: request.delegationPolicy === 'gated' ? evidence.observe : undefined }));
+    onToolOutcome: data => { childOutcome = data; },
+    beforeTool: (name, args) => {
+      if (denied) throw new Error('只读探索已达到工具预算上限。');
+      signal.throwIfAborted();
+      context.beforeTool?.(name, args);
+    },
+    observeSource: request.delegationPolicy === 'gated' ? evidence.observe : undefined }, input.scopePath));
   const scopeLabel = input.scopePath || '.';
   const subPrompt = `你是 LocalCode 的只读代码探索子代理。
 只能使用 list_files、read_outline、search 和 read_file 在最多 ${MAX_EXPLORE_STEPS} 次工具调用内回答问题。
@@ -543,14 +579,19 @@ async function runExploreSubagent(
       else if (text) finalText = text;
       if (event.message.stopReason === 'error') subError ||= event.message.errorMessage || '探索子代理请求失败。';
     } else if (event.type === 'tool_execution_start') {
+      childOutcome = undefined;
       const toolId = delegationId + '.t' + ++childSteps;
-      telemetry('tool_start', { toolId, toolName: safeToolName(event.toolName) });
-      if (childSteps > MAX_EXPLORE_STEPS || !consumeTool()) {
+      denied = denied || childSteps > MAX_EXPLORE_STEPS || !consumeTool();
+      if (!denied) telemetry('tool_start', { toolId, toolName: safeToolName(event.toolName) });
+      else {
+        telemetry('tool_rejected', { toolId, toolName: safeToolName(event.toolName), code: 'budget_exhausted' });
         subError = '只读探索已达到工具预算上限。';
         onAbort();
       }
     } else if (event.type === 'tool_execution_end') {
-      telemetry('tool_end', { toolId: delegationId + '.t' + childSteps, toolName: safeToolName(event.toolName), isError: event.isError });
+      if (denied) return;
+      telemetry('tool_end', { toolId: delegationId + '.t' + childSteps, toolName: safeToolName(event.toolName), isError: event.isError,
+        ...toolDetails(childOutcome, event.toolCallId, event.toolName, event.isError, event.result) });
       if (event.isError) return;
       const snippet = resultText(event.result).trim().slice(0, 600);
       if (snippet) findings.push(snippet);
@@ -593,7 +634,11 @@ export async function createPiSession(request: RunRequest, context: EngineToolCo
     : '';
   // Small-context local models skip the repo map; orientation is not worth
   // their prompt budget. Plan runs keep it (they are read-only explorations).
-  const repoMap = lowContext ? '' : await projectRepoMap(request);
+  // Ranked maps inspect file contents. Limit them to isolated task trees.
+  const ranked = request.evaluation && !lowContext
+    ? await buildRankedRepoMap(request, { budgetChars: 1500, maxFiles: 32, signal })
+    : '';
+  const repoMap = lowContext ? '' : ranked || await projectRepoMap(request);
   const systemPrompt = [systemPromptFor(request), projectConventions, repoMap].filter(Boolean).join('\n\n');
 
   const { runtime, model, thinkingLevel, transport, getTransportError } = await createConfiguredModelRuntime(request, signal, {
@@ -610,6 +655,7 @@ export async function createPiSession(request: RunRequest, context: EngineToolCo
     ...(request.projectPath || request.attachments?.some(a => a.kind !== 'image') || request.workMode === 'plan' || request.goal ? createWorkspaceTools(context) : []),
     ...(request.projectPath && !request.evaluation ? [createSkillTool(context)] : []),
   ]);
+  context.telemetry?.('capabilities', { canDelegate: customTools.some(tool => tool.name === 'explore_codebase') });
   // The SDK needs a cwd even for chat. Its private transcript directory is not a workspace,
   // and no filesystem, command, resource discovery or built-in tools are exposed there.
   const cwd = request.projectPath || storage.directory;
@@ -651,6 +697,8 @@ export async function createPiSession(request: RunRequest, context: EngineToolCo
             modifiedFiles,
             prunedCache,
           }) as unknown as typeof ctx.messages;
+      // A later read after the edit should stay available.
+      if (!session.isCompacting) modifiedFiles.clear();
       return stream(model, prunedMessages === ctx.messages ? ctx : { ...ctx, messages: prunedMessages }, options);
     }
     // Preparation may compact first; once the final response starts, no hidden
@@ -715,7 +763,7 @@ export class AgentEngine {
     if (!/^[A-Za-z0-9_-]{1,100}$/.test(command.runId)) throw new Error('任务标识无效。');
     let resolveSettled!: () => void;
     const delegationPolicy = resolveDelegationPolicy(command.delegationPolicy);
-    const run: ActiveRun = { request: { ...command, delegationPolicy, grants: [...(command.grants ?? [])] }, controller: new AbortController(), toolCalls: 0, invalidCalls: 0,
+    const run: ActiveRun = { request: { ...command, delegationPolicy, grants: [...(command.grants ?? [])] }, controller: new AbortController(), toolCalls: 0, invalidCalls: 0, invalidStreak: 0,
       parentToolCalls: 0, childToolCalls: 0,
       assistantSeq: 0, budgetExhausted: false, summaryRequests: 0, summaryCompactionRequests: 0, userAborted: false, settled: false, pending: new Map(), startedAt: Date.now(),
       redactionKey: cloudKey(command), streamBuffers: new Map(), parts: new Map(),
@@ -772,8 +820,9 @@ export class AgentEngine {
 
   private log(run: ActiveRun, data: Record<string, unknown>): void {
     if (!run.logFile) return;
-    // Only explicit telemetry fields are accepted here; never serialize RunRequest/provider secrets.
-    try { appendFileSync(run.logFile, JSON.stringify(redactValue({ at: new Date().toISOString(), elapsedMs: Date.now() - run.startedAt, ...data }, run.redactionKey)) + '\n', 'utf8'); }
+    const event = projectEvent(data);
+    if (!event) return;
+    try { appendFileSync(run.logFile, JSON.stringify(redactValue({ at: new Date().toISOString(), elapsedMs: Date.now() - run.startedAt, ...event }, run.redactionKey)) + '\n', 'utf8'); }
     catch { /* UI results remain available if the log disk becomes unavailable mid-run. */ }
   }
 
@@ -897,22 +946,37 @@ export class AgentEngine {
         }
         break;
       case 'tool_execution_start':
+        run.outcome = undefined;
+        run.rejectedTool = Number.isFinite(limit) && run.toolCalls >= limit;
+        if (run.rejectedTool) {
+          this.log(run, { type: 'tool_rejected', actor: 'parent', toolName: safeToolName(event.toolName), code: 'budget_exhausted' });
+          this.fail(run, budgetExhaustedMessage(limit, run.request.locale));
+          break;
+        }
         this.log(run, { type: 'tool_start', actor: 'parent', toolId: 'p' + ++run.parentToolCalls, toolName: safeToolName(event.toolName) });
         this.send(run, { type: 'progress', progress: { phase: 'tool', since: new Date().toISOString() } });
         this.send(run, { type: 'tool_start', toolCallId: event.toolCallId, name: event.toolName, args: event.args });
-        if (Number.isFinite(limit) && run.toolCalls >= limit) this.fail(run, budgetExhaustedMessage(limit, run.request.locale));
-        else ++run.toolCalls;
+        ++run.toolCalls;
         break;
       case 'tool_execution_end': {
-        this.log(run, { type: 'tool_end', actor: 'parent', toolId: 'p' + run.parentToolCalls, toolName: safeToolName(event.toolName), isError: event.isError });
+        if (run.rejectedTool) break;
         const text = resultText(event.result);
+        const details = toolDetails(run.outcome, event.toolCallId, event.toolName, event.isError, event.result);
+        this.log(run, { type: 'tool_end', actor: 'parent', toolId: 'p' + run.parentToolCalls, toolName: safeToolName(event.toolName),
+          isError: event.isError, ...details });
         this.send(run, { type: 'tool_result', toolCallId: event.toolCallId, result: text, isError: event.isError });
-        if (event.isError && /^(?:Validation failed for tool |Invalid arguments for tool |Tool .+ not found)/.test(text)) {
-          if (++run.invalidCalls >= 2) this.fail(run, '工具参数再次未通过验证，本轮已停止。请调整请求后重试。');
+        if (!event.isError) run.invalidStreak = 0;
+        if (event.isError && details.code === 'invalid_arguments') {
+          run.invalidCalls++;
+          if (++run.invalidStreak >= 2) {
+            this.log(run, { type: 'invalid_limit', actor: 'parent', code: 'invalid_arguments' });
+            this.fail(run, '工具参数再次未通过验证，本轮已停止。请调整请求后重试。');
+          }
           else if (run.toolCalls < limit) this.send(run, { type: 'notice', message: '工具参数未通过验证，允许模型纠正一次；无效调用未执行。' });
         }
         if (Number.isFinite(limit) && run.toolCalls >= limit && !run.controller.signal.aborted && !run.budgetExhausted) {
           run.budgetExhausted = true;
+          this.log(run, { type: 'tool_limit', actor: 'parent', code: 'budget_exhausted' });
           const locale = run.request.locale ?? DEFAULT_LOCALE;
           const budgetNotice = limit === MAX_TOOL_CALLS
             ? translate(locale, '本轮 12 次工具调用预算已耗尽，正在根据已有结果生成最后一条总结；不会再执行工具。')
@@ -954,7 +1018,7 @@ export class AgentEngine {
       const logs = path.join(request.dataDir, 'logs'); await mkdir(logs, { recursive: true });
       run.logFile = path.join(logs, `agent-${request.runId}.jsonl`);
       this.log(run, { type: 'run_start', delegationPolicy: request.delegationPolicy, evaluation: !!request.evaluation,
-        ...(request.evaluation ? {} : { sessionId: request.sessionId, projectPath: request.projectPath }), model: request.provider.model,
+        toolLimit: limit,
         contextWindow: request.provider.contextWindow, maxTokens: request.provider.maxTokens });
       run.controller.signal.throwIfAborted();
       const mutationToolNames = ['write_file', 'edit_file', 'powershell', 'start_background_command', 'poll_process_output', 'stop_process'];
@@ -970,6 +1034,7 @@ export class AgentEngine {
         transportFailure: message => { run.failure ??= message; },
         requestApproval: (input, signal) => this.requestApproval(run, input, signal),
         requestQuestion: (questions, signal) => this.requestQuestion(run, questions, signal),
+        onToolOutcome: data => { run.outcome = data; },
         onFileModified: filePath => { run.modifiedFiles.add(filePath); },
         beforeTool: name => {
           if (request.evaluation && !EVALUATION_TOOLS.has(name)) throw new Error('评测不允许该工具。');

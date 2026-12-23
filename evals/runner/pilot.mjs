@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { prepareTask, TASK_VERSION, UPSTREAM } from '../tasks/index.mjs';
 import { collectPatch, gradePatch, gradeTask, VERIFIER_VERSION } from '../verifier/index.mjs';
-import { drive, WORKER } from './drive.mjs';
+import { drive, finalize, WORKER } from './drive.mjs';
 import { deepseekRequest, preflight } from './gateway.mjs';
 import { MODEL, MODEL_SNAPSHOT, PRICE, LIMIT, UNIT } from './budget.mjs';
 import { reviewTransport } from './resume.mjs';
@@ -68,7 +68,7 @@ if (!regrade) {
 }
 
 const manifest = await read(manifestPath);
-if (manifest.taskVersion !== TASK_VERSION || JSON.stringify(manifest.matrix)!==JSON.stringify(matrix)) throw Error('Task version differs');
+if (manifest.verifier !== VERIFIER_VERSION || manifest.taskVersion !== TASK_VERSION || JSON.stringify(manifest.matrix)!==JSON.stringify(matrix)) throw Error('Task version differs');
 const replayResults = [];
 function infrastructureFailure(report) {
   return !report.trace.length || report.grade.status === 'error' || report.status === 'worker_error'
@@ -80,7 +80,7 @@ for (const [task,policy] of matrix) {
   const resultFile = path.join(trialDir,'result.json');
   const patchFile = path.join(trialDir,'patch.json');
   if (regrade) {
-    if (!(await exists(resultFile))) continue;
+    if (!(await exists(resultFile))) { replayResults.push({slot, status:'missing'}); continue; }
     const prev = await read(resultFile);
     if (prev.task !== task || prev.policy !== policy || prev.source !== manifest.source || prev.model !== manifest.model)
       throw Error('Record mismatch: ' + slot);
@@ -122,7 +122,7 @@ for (const [task,policy] of matrix) {
     grade = await gradeTask(task,projectPath);
     if (grade.passed) throw Error('Cannot persist replay artifact');
   }
-  await save(resultFile,{task,policy,source:manifest.source,continuation:reviewed?.digest,...report,patchSha256,grade});
+  await save(resultFile,{task,policy,source:manifest.source,continuation:reviewed?.digest,...finalize(report,grade),patchSha256});
   console.log(slot,report.status,grade.status,live?report.reservedCny:'scripted');
   if (infrastructureFailure({...report,grade})) throw Error('Infrastructure stop: '+slot);
   if (!live) {
@@ -139,5 +139,5 @@ for (const [task,policy] of matrix) {
 if (regrade) {
   await save(path.join(dir,'regrade-'+Date.now()+'.json'),{verifier:VERIFIER_VERSION,results:replayResults});
   console.log('Regraded',replayResults.length,'identical',replayResults.filter(x=>x.same).length);
-  if (!replayResults.length || replayResults.some(x => !x.same)) process.exitCode = 1;
+  if (replayResults.length !== matrix.length || replayResults.some(x => !x.same || x.grade.status === 'error')) process.exitCode = 1;
 }

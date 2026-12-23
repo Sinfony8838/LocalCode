@@ -1,6 +1,8 @@
 # LocalCode 的委派实验
 
-**同一个问题交给只读子代理调查，能否换来正确修复？** 用两道从 Commander.js 源码构造的新任务做先导实验。先验收评测系统，再接入 DeepSeek。旧版 `benchmarks/` 的题目、判分和分数均未进入这套实验。
+**当前版本**　从 [engineering-1 复现指南](ENGINEERING.zh-CN.md) 开始。新套件含 12 题、45 格脚本联调与按题配对报告，和下面两道先导回归题分开。首轮真实试跑已结束，无新增付费运行。
+
+**同一个问题交给只读子代理调查，能否换来正确修复？** 先导实验使用两道从 Commander.js 源码构造的任务。旧版 `benchmarks/` 的题目、判分和分数均未进入这套实验。
 
 [题目与评分校准](tasks/README.md) · [离线结果与演示](../docs/AGENT_INTERVIEW.zh-CN.md) · [SWE-bench 独立对照](public/README.md)
 
@@ -29,13 +31,13 @@ python -B ../../evals/analysis/report.py $run.FullName
 | B · native | 是，模型决定 | 沿用默认探索逻辑，观察申请、实际启动和工具开销 |
 | C · gated | 是，模型申请 | 预算不足、问题为空或无新证据的重复请求会被拒绝。只采纳有可核验行号引用的子代理结果 |
 
-[调度规则](../LocalCode/source/src/agent/delegation.ts)用规范化问题、范围和已观察的非空代码行数去重。子代理只读、不能再委派，最多用 6 次工具、45 秒。C 启动前还要留 2 次工具机会给主代理。引用核验要求子代理确实看到过该行、路径在范围内且内容未变化。它不能证明解释正确，也不会识别所有语义近似的问题。桌面端保持 B，可在启动应用前设置进程环境变量 `LOCALCODE_DELEGATION_POLICY=gated` 或 `solo` 做本地对照。
+[调度规则](../LocalCode/source/src/agent/delegation.ts)用规范化问题、范围和同一范围内新增或变化的非空源码行去重。子代理只读、不能再委派，最多用 6 次工具、45 秒。C 启动前还要留 2 次工具机会给主代理。引用核验要求子代理确实看到过该行、路径在范围内且内容未变化。它不能证明解释正确，也不会识别所有语义近似的问题。桌面端保持 B，可在启动应用前设置进程环境变量 `LOCALCODE_DELEGATION_POLICY=gated` 或 `solo` 做本地对照。
 
 六次固定顺序为 01A、02B、01C、02A、01B、02C。每格独立工作区、内存会话、工具上限 36 次（含主子）、引擎限时 360 秒、上下文配置 65,536、单次输出最多 4,096 tokens、关闭思考、温度 0.2。三组共用读写、搜索和大纲工具。禁用终端、网页、技能及外部文件。子进程只拿到本机网关临时凭据。候选补丁只允许修改既有 `lib/*.js`。评分时在干净目录重建，使用 QuickJS/WASM 限制宿主访问、内存和时间。运行时只支持题目所需的 Node 行为子集。
 
 [独立评分](verifier/index.mjs)要求有有效改动，且目标与回归断言全部满足。引擎停止状态、评分器异常、任务成败分列。每个结果关联任务版本、判分版本、Git 提交、worker 摘要、补丁摘要和脱敏轨迹。原始产物仅存本机 `evals/evidence/`，禁止上传整个目录。复判检查补丁摘要后生成新的 `regrade-*.json`，保留原判。报告工具核对请求账本后生成 `report.md`、`report.csv` 和 `report.json`。
 
-## DeepSeek 官方 API 试跑（单独执行）
+## 历史 DeepSeek 试跑协议（已结束，禁止复用该批预算）
 
 仅在有可用额度且已复核模型与费用后执行。密钥用本机 `DEEPSEEK_API_KEY` 环境变量提供，避免写入脚本、命令参数、日志或 Git。直接访问 `api.deepseek.com`，不跟随重定向。`--preflight` 仅查询[模型列表](https://api-docs.deepseek.com/zh-cn/api/list-models/)，无法证明余额足够或确认别名背后的精确版本。2026-12-22 核对的[官方定价](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/)中 `deepseek-flash` 对应 V4.1-Flash-1214。若别名指向或价格变化，先停止并复核方案。
 

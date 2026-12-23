@@ -34,11 +34,24 @@ const inScope = (file: string, scope: string) => !scope || file.startsWith(scope
 /** Register only actual source lines exposed by a tool, never paths parsed from arbitrary file contents. */
 export class SourceEvidence {
   private readonly lines = new Map<string, Map<number, string>>();
+  private readonly revisions = new Map<string, number>();
+  private revision = 0;
+
+  version(scope = ''): number {
+    const prefix = workspacePathKey(scope);
+    let version = 0;
+    for (const [file, revision] of this.revisions) if (inScope(file, prefix)) version = Math.max(version, revision);
+    return version;
+  }
+
   readonly observe = (path: string, line: number, text: string) => {
     if (!text.trim()) return;
     const file = workspacePathKey(path);
     if (!this.lines.has(file)) this.lines.set(file, new Map());
-    this.lines.get(file)!.set(line, digest(text));
+    const hash = digest(text);
+    if (this.lines.get(file)!.get(line) === hash) return;
+    this.lines.get(file)!.set(line, hash);
+    this.revisions.set(file, ++this.revision);
   };
 
   count(scope = ''): number {
@@ -95,25 +108,25 @@ export class DelegationController {
       this.telemetry(type, { policy, delegationId, parentToolId, ...fields });
     log('delegation_request');
     const evidenceCount = this.evidence.count(input.scopePath);
-    const { key, allowed, reason } = decideDelegation(policy, input, remainingTools, evidenceCount, this.history);
+    const revision = this.evidence.version(input.scopePath);
+    const { key, allowed, reason } = decideDelegation(policy, input, remainingTools, revision, this.history);
     log('delegation_decision', { allowed, reason, remainingTools, evidenceCount });
     if (!allowed) {
       return reason === 'tool_budget' ? '剩余工具次数不足，请直接修改并核实结果。'
         : '本次未委派。请自行查证新线索，避免重复调查同一问题。';
     }
-    this.history.set(key, evidenceCount);
+    this.history.set(key, revision);
     log('delegation_start');
     const signal = AbortSignal.any([parentSignal, AbortSignal.timeout(this.timeoutMs)]);
     const evidence = new SourceEvidence();
     const fallback = '只读探索未返回可核实的证据。请在剩余额度内自行读取和验证。';
     try {
       const summary = await invoke({ delegationId, evidence, signal });
-      parentSignal.throwIfAborted();
+      signal.throwIfAborted();
       if (policy === 'native') {
         log('delegation_end', { status: 'completed', reason: 'unchecked' });
         return summary;
       }
-      signal.throwIfAborted();
       const counts = await evidence.check(summary, input.scopePath ?? '', this.workspace, signal);
       const verified = counts.citationCount > 0 && counts.citationCount === counts.verifiedCount;
       log('delegation_end', { status: verified ? 'completed' : 'fallback',

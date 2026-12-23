@@ -8,23 +8,23 @@ import { Budget, MAX_OUTPUT, MODEL, UNIT } from './budget.mjs';
 import { openGateway } from './gateway.mjs';
 
 export const WORKER = fileURLToPath(new URL('../../LocalCode/source/dist/worker.mjs', import.meta.url));
-const visible = new Set(['run_start','tool_start','tool_end','delegation_request','delegation_decision',
-  'delegation_start','delegation_end','run_settled','request_retry','explore_request_retry',
-  'request_start','explore_request_start','compaction_start','compaction_end','model_usage']);
-const fields = new Set(['type','elapsedMs','policy','actor','toolId','toolName','isError','delegationId',
-  'parentToolId','reason','allowed','remainingTools','evidenceCount','citationCount','verifiedCount',
-  'status','parentToolCalls','childToolCalls','toolCalls','stopReason','delegationPolicy']);
-function summarize(trace) {
-  return trace.filter(e => visible.has(e.type)).map(event => {
-    const row = Object.fromEntries(Object.entries(event).filter(([k,v]) => fields.has(k) &&
-      (typeof v === 'boolean' || typeof v === 'number' || (typeof v === 'string' && /^[a-z0-9_.-]{1,64}$/i.test(v)))));
-    if (event.type === 'model_usage') {
-      for (const name of ['input','output','cacheRead','cacheWrite']) {
-        if (Number.isSafeInteger(event.usage?.[name])) row[name] = event.usage[name];
-      }
-    }
-    return row;
-  });
+import { projectEvent } from '../../LocalCode/source/src/agent/telemetry.ts';
+
+export function summarize(events) {
+  return events.map(projectEvent).filter(Boolean).map(({usage, ...event}) => ({ ...event, ...usage }));
+}
+
+export function finalize(report, grade) {
+  const trace = [...report.trace];
+  const append = (stage, code) => trace.push({ schema: 2, type: 'outcome', stage, code, elapsedMs: report.durationMs });
+  if (report.status === 'transport') append('model','transport');
+  if (report.status.startsWith('provider_')) append('model','model_error');
+  if (['worker_error','timeout','truncated','budget','interrupted'].includes(report.status)) append('run', report.status);
+  if (grade.status === 'error') append('grader','grader_error');
+  else if (grade.status === 'timeout') append('grader','grader_timeout');
+  else if (!grade.passed) append('grader', grade.reason === 'no-patch' ? 'no_patch' : 'checks_failed');
+  append('task', grade.status === 'error' ? 'unknown' : grade.passed ? 'passed' : 'task_failed');
+  return { ...report, trace, grade };
 }
 
 export async function drive({ trialDir, projectPath, policy, prompt, send, timeout = 360000 }) {

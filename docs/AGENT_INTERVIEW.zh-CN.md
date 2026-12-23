@@ -1,8 +1,8 @@
 # LocalCode · 从一次错误修复讲到 Agent 可靠性
 
-**0.2.13 的演示切入点**　任务结束，界面显示完成，公开示例也通过了。为什么还要独立判分？如果修改已写进磁盘，应用却在保存回执前退出，下一次如何判断该不该再写？这两个问题可以用同一套文件工作区讲清楚。
+**0.2.15 的演示切入点**　任务结束，界面显示完成，公开示例也通过了。为什么还要独立判分？如果修改已写进磁盘，应用却在保存回执前退出，下一次如何判断该不该再写？这两个问题可以用同一套文件工作区讲清楚。
 
-[复现步骤与试跑预算](../evals/README.md) · [题面与控制解](../evals/tasks/README.md) · [重启验收脚本](../LocalCode/source/scripts/acceptance-recovery.mjs)
+[新矩阵、设计与预算](../evals/ENGINEERING.zh-CN.md) · [先导复现](../evals/README.md) · [题面与控制解](../evals/tasks/README.md) · [重启验收脚本](../LocalCode/source/scripts/acceptance-recovery.mjs)
 
 ## 按岗位选择演示
 
@@ -15,6 +15,18 @@
 | 评测 · 实习 | [字节 TikTok 研发自动化](https://careers.larksuite.com/campus/position/7701273587465914629/detail) · [千问办公评测，转载](https://offerseek.ai/jobs/387545) | [控制解](../evals/verifier/controls.mjs)和[断言](../evals/verifier/cases.mjs)，解释公开示例为何漏判 |
 | 评测 · 校招 | [字节 AI Platform 数据与评测](https://careers.larksuite.com/campus/position/7667950077989980469/detail) | [任务驱动](../evals/runner/pilot.mjs)与[Python 汇总](../evals/analysis/report.py)，演示失败样本保留和离线复判 |
 
+### 2026-12-23 补充的岗位与研究依据
+
+[字节全球电商 2027 实习](https://joinbytedance.com/search/7686119680478644485)涉及运行循环、上下文压缩、工具编排与回放。[字节西雅图评测应届岗](https://joinbytedance.com/search/7672391016194066693)重视自动判分、轨迹和可靠性。[阿里通义 DeepResearch 研究实习](https://github.com/Alibaba-NLP/DeepResearch#-talent-recruitment)列出检索与多智能体方向。[腾讯伦敦评测实习](https://tencent.wd1.myworkdayjobs.com/en-US/Tencent_Careers/job/Agent-Evaluation-Intern_R107491-1)与[新加坡编程模型研究实习](https://tencent.wd1.myworkdayjobs.com/Tencent_Careers/job/Singapore-CapitaSky/Research-Intern---Coding-LLMs_R107653-1)可用于对照工具错误恢复、数据质量与仓库任务。海外岗位仅作工程方向参考，未核实当前申请窗口。项目未训练强化学习策略。
+
+|证据|在 LocalCode 中如何取舍|
+|---|---|
+|[SWE-bench 官方 FAQ](https://www.swebench.com/SWE-bench/faq/) 与 [Verified 审计](https://openai.com/index/why-we-no-longer-evaluate-swe-bench-verified/)|固定提交、独立运行编号，审查误收与误拒。公开控制题和自研留出分列|
+|[Terminal-Bench 复判](https://www.tbench.ai/news/terminal-bench-4-1) 与 [Harbor 任务规范](https://docs.harborframework.com/tasks/overview)|保存补丁，隔离环境与判分。原判不可变，缺件须显式失败|
+|[AgentBench](https://arxiv.org/abs/2308.03688)、[BFCL](https://gorilla.cs.berkeley.edu/leaderboard.html) 与 [百炼轨迹字段](https://help.aliyun.com/zh/model-studio/agenteval-evaluation-set-trajectory-data)|多轮状态、无效参数、空结果和错误恢复单独验收。用枚举和计数诊断，避免将模型回复或隐含推理写入评测日志|
+|[多智能体受控实验](https://arxiv.org/abs/2512.08296) 与 [基础设施噪声](https://www.anthropic.com/research/infrastructure-noise)|关注问题能否拆解、主子总预算和环境差异。模型发起，程序审核。没有自然调用就不估算委派收益|
+|[长程任务工程实践](https://www.anthropic.com/research/effective-harnesses-for-long-running-agents) 与 [METR 时间跨度](https://metr.org/time-horizons/)|把依赖压缩的多轮执行、写入回执和重启恢复分开测试。机器耗时不能换算成人类专家工作时长|
+
 ## 三分钟演示
 
 1. **第一分钟，先看错误解。** 在 `LocalCode/source` 按[复现步骤](../evals/README.md)生成离线报告。打开 `cmd-01` 的 `default-overridden`。输入 `A a A` 时只改为精确去重就能通过公开样例。若默认数组中已有元素，首个实参应替换默认值，错误解却保留了它。说明为何需要输入边界和反例。
@@ -26,7 +38,7 @@
 npm.cmd run build
 node scripts/acceptance-recovery.mjs
 # 已完成本地打包时可运行
-node scripts/acceptance-recovery.mjs "../app/releases/0.2.14/LocalCode-win32-x64/LocalCode.exe"
+node scripts/acceptance-recovery.mjs "../app/releases/0.2.15/LocalCode-win32-x64/LocalCode.exe"
 ```
 
 ## 实验记录和证据边界
@@ -52,7 +64,9 @@ node scripts/acceptance-recovery.mjs "../app/releases/0.2.14/LocalCode-win32-x64
 
 **边界**　逐操作凭据记录会话、轮次、工具、工作区身份和前后摘要，撤销仍基于原有修改记录。进入替换阶段后若看到旧内容，无法判断是否被人主动还原，系统暂停。补写范围限项目内文件，重启不恢复旧审批。重复写入保护针对同一文件和相同参数，无法识别所有语义等价的操作。并发点击只能启动一个新轮次。
 
-**待实测**　DeepSeek 六格尚未付费执行。[SWE-bench Multilingual](../evals/public/README.md) 的两道真实题已校验数据及补丁，官方容器尚未评分。下一轮先观察真实模型在跨模块题中是否主动委派。若从未触发，应先分析任务和触发条件。若触发，再比较正确性、失败原因和每成功任务费用。扩样使用未参与调优的留出任务。
+**首轮真实试跑**　2026-12-23，DeepSeek Flash 两题三组共六格。cmd-01 无有效改动，三次分别出现传输中断、两次无效参数导致停止和工具额度用尽。cmd-02 三份补丁均通过。6 份产物复判一致，允许委派的 4 次均未申请。旧日志无法确定搜索报错原因。没有真实的重复试验，不能宣称稳定性或策略提升。[SWE-bench Multilingual](../evals/public/README.md) 仅核验了数据，未运行官方容器。
+
+**新版本现场演示**　在源码目录执行 `node ../../evals/runner/diagnostics.mjs`。第一组模拟响应从错误参数和无效正则开始，经过正常空结果、越界拒绝、重复失败，最后成功在单文件定位符号。第二组连续两次参数不合规，终态应为 failed。再打开 [队列任务](../evals/tasks/queue.mjs) 的投递例子，解释为什么分隔符拼接二元以上的键会误删不同投递。对比验证集两轮模拟结果，第一轮注入参考解，第二轮注入错误解，正好用来核对两种 k 指标。
 
 ## 简历写法
 
@@ -65,5 +79,21 @@ node scripts/acceptance-recovery.mjs "../app/releases/0.2.14/LocalCode-win32-x64
 
 **评测方向**
 
-- 实习版　在 Commander.js 固定版本上设计 2 道原创修复题，构造 26 项目标检查和每题 29 项行为回归。用未修复、遗漏边界、参考和等价实现校准判分，识别两份能通过公开示例的错误解。
-- 校招版　搭建 Node.js 引擎驱动、QuickJS/WASM 隔离执行和 Python 报告流程，按三种委派策略记录调用轨迹和预算账本。完成 6 次脚本化端到端联调，冻结补丁后离线复判 6/6 一致，保留失败与缺失记录。
+- 实习版　设计 12 道代码任务，覆盖固定上游版本和三个原创项目，用未修复、遗漏边界、参考和等价实现校准判分。12 份通过公开示例的错误解均被独立检查拦截。
+- 校招版　搭建 Node.js worker、QuickJS/WASM 隔离判分和 Python 统计流水线，在 45 格脚本联调中验证产物复判。首轮 6 次真实模型尝试单列，追踪 1 次传输中断和 4 次允许委派却零申请的负结果。
+
+### 面试追问
+
+**实习**
+
+- 没有报错的工具调用是否选对了工具？举一次无匹配的正常搜索和一次参数拒绝，说明需要什么额外标注。
+- 为什么公开示例通过仍不能接受补丁？现场构造一个带冒号的投递键碰撞。
+- 子代理返回正确文件名能证明解决问题吗？演示行号从未出现、行内容变化和错误推论的区别。
+- 为什么首轮的 6/6 复判不能写作模型通过率？指出未修改产物同样可以复判一致。
+
+**校招**
+
+- 如何避免把费用或工具额度留给子代理后导致主代理无法写入？说明共享额度、保留量和同构建配对。
+- 控制题可能漏测哪些解？讨论等价实现、过窄测试、公开污染、相近任务拆分与未参与调优的边界。
+- 假如写入成功但回执丢失，外部又修改文件，应如何继续？解释冲突暂停、权限重验和不可重复执行的命令。
+- 样本少、账本缺失或网关升级时怎么办？解释计划分母、有效配对数、未知成本和补做新批次的条件。

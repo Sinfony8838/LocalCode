@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, writeFile, readFile, realpath, rm } from 'node:fs/promises';
+import { mkdtemp, symlink, mkdir, writeFile, readFile, realpath, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -32,6 +32,61 @@ function invokeTool(context: WorkspaceToolContext, tool: string, args: Record<st
 }
 
 describe('evaluation capabilities', () => {
+  it('enforces the requested subtree before reading, including with full access', async () => {
+    const tools = createExploreSubagentTools({ ...ctx, evaluation: false }, 'src');
+    const list = tools.find(tool => tool.name === 'list_files')!;
+    for (const args of [{}, {path:'src2'}, {path:'src/../src'}, {path:'attachment:demo'}, {path:ctx.projectPath}]) {
+      await expect(list.execute('id', args, signal, undefined, {} as never)).rejects.toThrow();
+    }
+    const result = await list.execute('id', {path:'src'}, signal, undefined, {} as never);
+    expect(JSON.stringify(result.content)).toContain('sum.ts');
+  });
+
+  it('keeps sibling directory junctions out of nested investigation and enumeration', async () => {
+    const sibling = path.join(ctx.projectPath,'internal');
+    await mkdir(sibling);
+    await writeFile(path.join(sibling,'restricted.ts'),'private_marker');
+    await symlink(sibling,path.join(ctx.projectPath,'src','pointer'),'junction');
+    const tools = createExploreSubagentTools(ctx,'src');
+    for (const [name,args] of [['list_files',{path:'src',recursive:true}],
+      ['search',{path:'src',query:'private_marker'}]] as const) {
+      const out = await tools.find(t=>t.name===name)!.execute('id', args, signal, undefined, {} as never);
+      expect(JSON.stringify(out.content)).not.toMatch(/pointer|restricted|private_marker/);
+    }
+    await expect(tools.find(t=>t.name==='read_file')!.execute('id',
+      {path:'src/pointer/restricted.ts'},signal,undefined,{} as never)).rejects.toThrow();
+  });
+
+  it('does not translate a nonproject investigation into a root investigation', async () => {
+    const exploreCodebase = vi.fn(async ()=>'unused');
+    for (const scopePath of [root,'attachment:demo']) {
+      await expect(invokeTool({...ctx,evaluation:false,exploreCodebase},'explore_codebase',
+        {scopePath,question:'check'})).rejects.toThrow();
+    }
+    expect(exploreCodebase).not.toHaveBeenCalled();
+  });
+
+  it('does not label a late native summary as a completed investigation', async () => {
+    const log = vi.fn();
+    const native = new DelegationController('native',ctx,log,1);
+    await expect(native.explore(input,10,signal,async () => {
+      await new Promise(resolve=>setTimeout(resolve,20));
+      return 'late';
+    })).rejects.toMatchObject({name:'TimeoutError'});
+    expect(log).toHaveBeenCalledWith('delegation_end',expect.objectContaining({status:'failed',reason:'timeout'}));
+  });
+
+  it('recognizes a changed line in scope, ignoring identical and unrelated reads', () => {
+    const evidence = new SourceEvidence();
+    evidence.observe('src/a', 1, 'before');
+    const version = evidence.version('src');
+    evidence.observe('src/a', 1, 'before');
+    evidence.observe('other/a', 2, 'elsewhere');
+    expect(evidence.version('src')).toBe(version);
+    evidence.observe('src/a', 1, 'after');
+    expect(evidence.version('src')).toBeGreaterThan(version);
+    expect(evidence.count('src')).toBe(1);
+  });
   it('keeps native as default and gives explicit policy priority over environment', () => {
     vi.stubEnv('LOCALCODE_DELEGATION_POLICY', undefined);
     expect(resolveDelegationPolicy()).toBe('native');

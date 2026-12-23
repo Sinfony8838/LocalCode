@@ -74,10 +74,13 @@ export function managedTransport(options: TransportOptions) {
       const arm = () => { clearTimeout(timer); timer = setTimeout(() => { idle = true; controller.abort(new Error(translate(locale, '模型请求超过 120 秒没有有效进展，已停止。已完成的文件修改仍保留。'))); }, options.idleMs ?? 120000); };
       touch = arm; close = dispose; arm(); emit('waiting');
       options.telemetry('request_start', { attempt: attempt + 1 });
+      let httpFailure = false;
+      const errorEvent = () => options.telemetry('request_error', { attempt: attempt + 1, code: httpFailure ? 'model_error' : 'transport' });
       try {
         const response = await (options.fetch ?? fetch)(input, { ...init, signal, redirect: 'error' });
         if (!observed.has('response')) { observed.add('response'); options.telemetry('first_response'); }
         if (!response.ok) {
+          httpFailure = true;
           // Bound retained provider-controlled error data and release its body before retry.
           const reader = response.body?.getReader(); const chunks: Uint8Array[] = []; let size = 0;
           if (reader) try {
@@ -103,18 +106,19 @@ export function managedTransport(options: TransportOptions) {
         let finished = false;
         const clean = () => { if (finished) return; finished = true; signal.removeEventListener('abort', abort); release(); };
         let streamController: ReadableStreamDefaultController<Uint8Array>;
-        const abort = () => { if (finished) return; const reason = idle ? controller.signal.reason : abortError(locale); if (idle) options.failure?.(String(reason?.message ?? reason)); clean(); streamController.error(reason); void reader.cancel().catch(() => {}); };
+        const abort = () => { if (finished) return; const reason = idle ? controller.signal.reason : abortError(locale); if (idle) errorEvent(); if (idle) options.failure?.(String(reason?.message ?? reason)); clean(); streamController.error(reason); void reader.cancel().catch(() => {}); };
         const body = new ReadableStream<Uint8Array>({
           start(c) { streamController = c; signal.addEventListener('abort', abort, { once: true }); if (signal.aborted) abort(); },
           async pull(c) {
             try { const item = await reader.read(); if (finished) return; if (item.done) { clean(); c.close(); } else c.enqueue(item.value); }
-            catch (error) { if (!finished) { clean(); c.error(idle ? controller.signal.reason : error); } }
+            catch (error) { if (!finished) { if (!parentSignal.aborted) errorEvent(); clean(); c.error(idle ? controller.signal.reason : error); } }
           },
           async cancel() { clean(); controller.abort(); await reader.cancel().catch(() => {}); },
         });
         return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
       } catch (error) {
         release();
+        if (!parentSignal.aborted) errorEvent();
         if (!parentSignal.aborted) options.failure?.(String((idle ? controller.signal.reason : error)?.message ?? error));
         if (idle) throw controller.signal.reason;
         throw error;

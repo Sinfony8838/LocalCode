@@ -1,0 +1,166 @@
+[
+  {
+    "id": "cli-01",
+    "split": "development",
+    "tags": [
+      "cross-module",
+      "validation"
+    ],
+    "upstream": "0692be58103e1ea8052d5d45ab11cc02e197eea5",
+    "revision": "a88031fcfb9f33625e5f4e966d24e015dd76050fa33f3eeb510f121198f78fba",
+    "rubric": "492cee6a2e0a4ed08f25f496933b737713d9d5bd2083581a48f119c8d1565c78",
+    "targetCount": 6,
+    "regressionCount": 29
+  },
+  {
+    "id": "cli-02",
+    "split": "development",
+    "tags": [
+      "cross-module",
+      "help"
+    ],
+    "upstream": "0692be58103e1ea8052d5d45ab11cc02e197eea5",
+    "revision": "8990118b4ace69f237baf4a374a9f588a671c2fe3b75e31b8649c15287429971",
+    "rubric": "fed29f524b0a480da221040eeca3b8a29e0673defeeffbcc0a88f07ae14dd989",
+    "targetCount": 7,
+    "regressionCount": 29
+  },
+  {
+    "id": "cli-03",
+    "split": "development",
+    "tags": [
+      "precedence",
+      "source"
+    ],
+    "upstream": "0692be58103e1ea8052d5d45ab11cc02e197eea5",
+    "revision": "5f6db986fa5ad20ea54bb1ebd6086b925047ed7b4ec8c02e94d3ec07b1e430e3",
+    "rubric": "9f840cf1d86e912c6e32aaa38e016dc6990ca844844f9c5d87ca5a031d2ef3f3",
+    "targetCount": 5,
+    "regressionCount": 29
+  },
+  {
+    "id": "ledger-01",
+    "split": "development",
+    "tags": [
+      "parser",
+      "local-bug"
+    ],
+    "upstream": "engineering-1",
+    "revision": "0136e97787ca525e39db88ac397eb714c804733283ef58c245f6dda93c609bc8",
+    "rubric": "766fb0750e3bf13bb7bc4dc54bfc2ae4cf547bcb0ed3876ae142027267ed7aba",
+    "targetCount": 6,
+    "regressionCount": 6
+  },
+  {
+    "id": "ledger-02",
+    "split": "development",
+    "tags": [
+      "identity",
+      "cross-file",
+      "filters"
+    ],
+    "upstream": "engineering-1",
+    "revision": "5557a679f3d9b9ef1043ef67e8ee4339b6f8abd82edf187709cb57edc9753721",
+    "rubric": "f8c309fc19ac864160ab852a06457dc23d0f4c69508452518f2df07732923a9c",
+    "targetCount": 6,
+    "regressionCount": 6
+  },
+  {
+    "id": "ledger-03",
+    "split": "development",
+    "tags": [
+      "cross-module",
+      "data-minimization",
+      "independent-checks"
+    ],
+    "upstream": "engineering-1",
+    "revision": "d29d327799ec454eff0baf956da433224579d6b966b39fdd39a0f0f9371663b9",
+    "rubric": "0e69d9350d6b25be35250142b0338d37fd97932003f3dbac6cafe53110be67cb",
+    "targetCount": 6,
+    "regressionCount": 6
+  },
+  {
+    "id": "queue-01",
+    "split": "validation",
+    "tags": [
+      "journal",
+      "interruption",
+      "cross-module"
+    ],
+    "upstream": "engineering-1",
+    "revision": "162ec32f1f9959b2a202356b48cdbc32c15a0eb6275facff326d1d096c4b17a7",
+    "rubric": "eaba4393e58a9409e44218faa32f4fd97f0157dddc9bba4914be12c07d0556b3",
+    "targetCount": 6,
+    "regressionCount": 7
+  },
+  {
+    "id": "queue-02",
+    "split": "validation",
+    "tags": [
+      "retry",
+      "boundary",
+      "independent-checks"
+    ],
+    "upstream": "engineering-1",
+    "revision": "a631a80b321d9456c8ce5cb735301cda85bfeedb8586dd54b98e858bb5506c44",
+    "rubric": "3a34e9a67a2a85454fd5002bb6b722f06bf597b736935d52e739daf40ac69fd7",
+    "targetCount": 8,
+    "regressionCount": 7
+  },
+  {
+    "id": "queue-03",
+    "split": "validation",
+    "tags": [
+      "idempotency",
+      "data-integrity",
+      "cross-file"
+    ],
+    "upstream": "engineering-1",
+    "revision": "0792a4ca33f09eb6388c5d51c7dab6a56e588ce351ba1ff87c21e00b4b56bef9",
+    "rubric": "7a824c856cb85d9af87664f1a0beff963183d165b58676607e394e3f8f67774d",
+    "targetCount": 7,
+    "regressionCount": 7
+  },
+  {
+    "id": "route-01",
+    "split": "holdout",
+    "tags": [
+      "wide-retrieval",
+      "calendar",
+      "independent-checks"
+    ],
+    "upstream": "engineering-1",
+    "revision": "55696e3ecdece9fb0227ebb7d7a9bc31cbd1fc78e5914c1ed0f6bd757edddcc9",
+    "rubric": "7fadb1374d5112deb9aaa56aa4f4a1e31375f42306f3b040cf97412d2aa8b82e",
+    "targetCount": 9,
+    "regressionCount": 6
+  },
+  {
+    "id": "route-02",
+    "split": "holdout",
+    "tags": [
+      "wide-retrieval",
+      "pricing",
+      "independent-checks"
+    ],
+    "upstream": "engineering-1",
+    "revision": "6699f2dfd2415ad7102fab8fa9d3d1a70d48b83337b5f31b6e74612596a6dea9",
+    "rubric": "51c4fea68bae74a6236e7da83635d86713ae3d28ad2bbe5b78f79b15eb11e1ac",
+    "targetCount": 7,
+    "regressionCount": 6
+  },
+  {
+    "id": "route-03",
+    "split": "holdout",
+    "tags": [
+      "wide-retrieval",
+      "multi-evidence",
+      "ordering"
+    ],
+    "upstream": "engineering-1",
+    "revision": "2598d17a516aaee2ab57b1d469663968bbedb02552b8a0404d860ea9ab4e761c",
+    "rubric": "e6576afb6cd5774a375977edabf2d57bcc88589b10b0a6066a807710593a98a8",
+    "targetCount": 8,
+    "regressionCount": 6
+  }
+]
