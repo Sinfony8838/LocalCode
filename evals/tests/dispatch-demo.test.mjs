@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempDisposable, readFile } from 'node:fs/promises';
+import { mkdtempDisposable, readFile, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -36,7 +36,9 @@ test('counts model requests separately from starts and requires paired verified 
 });
 
 test('five dispatch controls preserve parent actions, verified evidence and the independently graded patch',async t=>{
-  const dir = await mkdtempDisposable(join(tmpdir(),'lc-dispatch-'));
+  // Windows runners can expose TEMP through an alias. Register the canonical
+  // root just like the desktop does, before the worker checks for substitution.
+  const dir = await mkdtempDisposable(join(await realpath(tmpdir()),'lc-dispatch-'));
   t.after(()=>dir.remove());
   const rows = await dispatchDemo(dir.path);
   assert.deepEqual(rows.map(r=>r.slot),['off','legacy-c','auto-serial','auto','ultra']);

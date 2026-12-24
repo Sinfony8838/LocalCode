@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempDisposable, readFile } from 'node:fs/promises';
+import { mkdtempDisposable, readFile, realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -8,7 +8,8 @@ import { scriptedActions } from '../runner/replay.mjs';
 import { suite } from '../tasks/suite.mjs';
 
 async function trial(t, arm, respond) {
-  const temp = await mkdtempDisposable(join(tmpdir(),'lc-recovery-'));
+  // Register a canonical workspace even when TEMP is a Windows short path.
+  const temp = await mkdtempDisposable(join(await realpath(tmpdir()),'lc-recovery-'));
   t.after(()=>temp.remove());
   const dir = join(temp.path,arm);
   const result = await runOfflineTrial(dir,arm,respond);
