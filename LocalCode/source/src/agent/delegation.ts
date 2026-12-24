@@ -7,6 +7,7 @@ type Policy = NonNullable<RunRequest['delegationPolicy']>;
 export type Exploration = { question: string; scopePath?: string };
 export const MAX_EXPLORE_STEPS = 6;
 const PARENT_RESERVE = 2; // one edit and one verification, after the exploration tool itself
+const scopeKey = (scope = '') => workspacePathKey(normalizeRelative(scope, true));
 
 export function resolveDelegationPolicy(explicit?: Policy): Policy {
   const value = explicit ?? process.env.LOCALCODE_DELEGATION_POLICY;
@@ -17,7 +18,7 @@ export function resolveDelegationPolicy(explicit?: Policy): Policy {
 
 export function decideDelegation(policy: Policy, input: Exploration, remainingTools: number,
   evidenceCount: number, history: ReadonlyMap<string, number>) {
-  const scope = workspacePathKey(input.scopePath || '');
+  const scope = scopeKey(input.scopePath);
   const question = input.question.normalize('NFKC').trim().toLowerCase().replace(/\s+/gu, ' ').replace(/[?!.。]+$/u, '');
   const key = JSON.stringify([scope, question]);
   if (policy === 'solo') return { key, allowed: false, reason: 'disabled' };
@@ -38,7 +39,7 @@ export class SourceEvidence {
   private revision = 0;
 
   version(scope = ''): number {
-    const prefix = workspacePathKey(scope);
+    const prefix = scopeKey(scope);
     let version = 0;
     for (const [file, revision] of this.revisions) if (inScope(file, prefix)) version = Math.max(version, revision);
     return version;
@@ -55,17 +56,18 @@ export class SourceEvidence {
   };
 
   count(scope = ''): number {
-    const prefix = workspacePathKey(scope);
+    const prefix = scopeKey(scope);
     let count = 0;
     for (const [file, lines] of this.lines) if (inScope(file, prefix)) count += lines.size;
     return count;
   }
 
   /** A citation proves line provenance, not that the model interpreted the line correctly. */
-  async check(summary: string, scope: string, ctx: WorkspaceContext, signal: AbortSignal) {
+  async check(summary: string, scope: string, ctx: WorkspaceContext, signal: AbortSignal, onVerified?: (line: string) => void) {
     let citationCount = 0;
     let verifiedCount = 0;
     const files = new Map<string, string[]>();
+    const verified: string[] = [];
     for (const match of summary.matchAll(/([^\s\x60"'()[\]{},，。；：、<>]+):(\d+)(?![\w])/gu)) {
       signal.throwIfAborted();
       citationCount++;
@@ -74,13 +76,14 @@ export class SourceEvidence {
         const line = Number(match[2]);
         const key = workspacePathKey(path);
         const hash = this.lines.get(key)?.get(line);
-        if (!hash || !inScope(key, workspacePathKey(scope))) continue;
+        if (!hash || !inScope(key, scopeKey(scope))) continue;
         if (!files.has(key)) files.set(key, (await readWorkspaceText(ctx, path)).split(/\r?\n/));
         const current = files.get(key)?.[line - 1];
-        if (current !== undefined && digest(current) === hash) verifiedCount++;
+        if (current !== undefined && digest(current) === hash) { verifiedCount++; verified.push(current); }
       } catch { /* Removed, unreadable, and unsafe paths are unverified. */ }
     }
     signal.throwIfAborted();
+    if (onVerified && citationCount === verifiedCount) verified.forEach(onVerified);
     return { citationCount, verifiedCount };
   }
 }
@@ -100,13 +103,14 @@ export class DelegationController {
     private readonly telemetry: Telemetry, private readonly timeoutMs = 45_000) {}
 
   async explore(input: Exploration, remainingTools: number, parentSignal: AbortSignal,
-    invoke: (child: ChildRun) => Promise<string>, parentToolId?: string): Promise<string> {
+    invoke: (child: ChildRun) => Promise<string>, parentToolId?: string, source: 'model' | 'system' = 'model',
+    onVerified?: (line: string) => void): Promise<string> {
     parentSignal.throwIfAborted();
     const delegationId = 'd' + ++this.sequence;
     const policy = this.policy;
     const log = (type: string, fields: Record<string, unknown> = {}) =>
-      this.telemetry(type, { policy, delegationId, parentToolId, ...fields });
-    log('delegation_request');
+      this.telemetry(type, { policy, delegationId, parentToolId, source, ...fields });
+    log(source === 'system' ? 'delegation_proposal' : 'delegation_request');
     const evidenceCount = this.evidence.count(input.scopePath);
     const revision = this.evidence.version(input.scopePath);
     const { key, allowed, reason } = decideDelegation(policy, input, remainingTools, revision, this.history);
@@ -127,7 +131,7 @@ export class DelegationController {
         log('delegation_end', { status: 'completed', reason: 'unchecked' });
         return summary;
       }
-      const counts = await evidence.check(summary, input.scopePath ?? '', this.workspace, signal);
+      const counts = await evidence.check(summary, input.scopePath ?? '', this.workspace, signal, onVerified);
       const verified = counts.citationCount > 0 && counts.citationCount === counts.verifiedCount;
       log('delegation_end', { status: verified ? 'completed' : 'fallback',
         reason: verified ? 'verified' : 'invalid_citation', ...counts });

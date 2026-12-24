@@ -79,7 +79,10 @@ export async function providerFixture(secret) {
         if (next.thinking) { for (const piece of parts(next.thinking)) delta({ reasoning_content: piece }); if (await pause()) return; for (const piece of parts(next.thinkingTail)) delta({ reasoning_content: piece }); if (next.tailGate) await next.tailGate; }
         if (tool) delta({ tool_calls: [{ index: 0, id: 'call_fixture', type: 'function', function: { name: tool.name, arguments: JSON.stringify(tool.args) } }] });
         else for (const piece of parts(next.text)) delta({ content: piece });
-        delta({}, tool ? 'tool_calls' : 'stop'); res.write('data: [DONE]\n\n');
+        delta({}, tool ? 'tool_calls' : 'stop');
+        // Match the final choices-free usage chunk of streamed chat completions.
+        res.write(`data: ${JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', model: body.model, choices: [], usage: { prompt_tokens: 12, completion_tokens: 10, total_tokens: 22 } })}\n\n`);
+        res.write('data: [DONE]\n\n');
       }
       res.end();
     } catch (e) { errors.push(e.message); res.writeHead(500); res.end('fixture failure'); }

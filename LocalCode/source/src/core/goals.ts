@@ -9,13 +9,15 @@ import type { GoalState, WorkMode } from '../shared/contracts';
 export const DEFAULT_GOAL_BUDGET_MS = 2 * 60 * 60 * 1000;
 
 /** Keep the interrupted run's allowance, even after switching providers or restarting twice. */
-export function remainingRecoveryTools(provider: {kind:string; maxToolCalls?:number}, runs: readonly {runId:string; toolAllowance?:number}[],
+export function remainingRecoveryTools(provider: {kind:string; maxToolCalls?:number}, runs: readonly {runId:string; toolAllowance?:number; childToolCalls?:number}[],
   calls: readonly {runId:string}[], recoveryRuns: readonly string[]) {
   const limit = provider.maxToolCalls ?? (provider.kind === 'ollama' ? 12 : 100);
   let remaining = limit;
   for (const id of recoveryRuns) {
-    const priorLimit = runs.find(r=>r.runId===id)?.toolAllowance;
-    remaining = Math.min(remaining, priorLimit ?? remaining) - calls.filter(t=>t.runId===id).length;
+    const run = runs.find(r => r.runId === id);
+    const childCalls = run?.childToolCalls ?? 0;
+    if (!Number.isSafeInteger(childCalls) || childCalls < 0) return 0;
+    remaining = Math.min(remaining, run?.toolAllowance ?? remaining) - calls.filter(t => t.runId === id).length - childCalls;
   }
   return Math.max(0, remaining);
 }

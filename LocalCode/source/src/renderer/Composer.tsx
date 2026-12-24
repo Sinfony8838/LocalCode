@@ -3,7 +3,8 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowUp, Check, FileText, Folder, Hand, Lightbulb, LoaderCircle, Paperclip, Plus, ShieldAlert, ShieldCheck, Square, Target, X } from 'lucide-react';
 import ModelPicker, { type ModelChoice } from './ModelPicker';
-import type { ApprovalMode, AttachmentInfo, FileEntry, GoalState, SessionView, WorkMode } from '../shared/contracts';
+import type { AgentMode, ApprovalMode, AttachmentInfo, FileEntry, GoalState, SessionView, WorkMode } from '../shared/contracts';
+import { AgentModePicker } from './AgentModePicker';
 
 export interface ComposerDraft {
   text: string;
@@ -12,10 +13,12 @@ export interface ComposerDraft {
   originDraft?: { key: string; signature: string };
   approvalMode: ApprovalMode;
   workMode: WorkMode;
+  agentMode: AgentMode;
   goal?: { objective: string; budgetMs: number };
 }
 export function emptyDraft(session?: SessionView): ComposerDraft {
-  return { text: '', attachments: [], approvalMode: session?.approvalMode || 'ask', workMode: session?.workMode || 'execute' };
+  return { text: '', attachments: [], approvalMode: session?.approvalMode || 'ask', workMode: session?.workMode || 'execute',
+    agentMode: session ? session.agentMode ?? 'off' : 'auto' };
 }
 /** Detects the `@query` token ending at the caret; null when no live mention. */
 export function detectMentionToken(text: string, caret: number): { start: number; query: string } | null {
@@ -166,7 +169,9 @@ export default function Composer({ draft, onChange, textareaRef, choices, select
         {mention.items.map((item, index) => <button type="button" role="option" aria-selected={index === mention.index} key={`${item.path}`} className={index === mention.index ? 'active' : ''} onMouseDown={event => { event.preventDefault(); applyMention(item); }}>
           {item.directory ? <Folder size={15} /> : <FileText size={15} />}<span>{item.name}</span><small>{item.path}</small>
         </button>)}
-      </div>}      <div className="composer-toolbar"><div className="composer-options">
+      </div>}
+      {projectId && <AgentModePicker mode={draft.agentMode} disabled={locked || settingsOpen} onChange={agentMode => onChange({ agentMode })} />}
+      <div className="composer-toolbar"><div className="composer-options">
         <button ref={addTrigger} className="icon-button composer-add" type="button" aria-label={t("添加附件或模式")} title={t("添加")} aria-haspopup="menu" aria-expanded={menu === 'add'} disabled={pending} onClick={() => setMenu(menu === 'add' ? undefined : 'add')}><Plus size={23} strokeWidth={1.8} /></button>
         <button ref={permissionTrigger} className={`permission-trigger ${draft.approvalMode === 'full' ? 'full-access' : ''}`} type="button" aria-label={t("审批模式")} title={t(permission.detail)} aria-haspopup="menu" aria-expanded={menu === 'permission'} disabled={locked} onClick={() => setMenu(menu === 'permission' ? undefined : 'permission')}><permission.Icon size={18} /><span>{t(permission.label)}</span></button>
         {draft.workMode === 'plan' && <><span className="composer-divider" /><button type="button" className="mode-chip" aria-label={t("关闭计划模式")} title={t("计划模式：先讨论方案，确认后实施")} disabled={locked} onClick={() => onChange({ workMode: 'execute' })}><Lightbulb size={18} /><span>{t("计划")}</span><X className="chip-dismiss" size={12} /></button></>}

@@ -12,7 +12,7 @@ function emit(event: AgentEvent | TransportMessage): void {
   else if (process.connected) process.send?.(event);
 }
 const permits = new Map<string, { runId: string; resolve(): void }>();
-const engine = new AgentEngine(emit, { acquireRequest: (request, signal) => new Promise((resolve, reject) => {
+const engine = new AgentEngine(emit, { acquireRequest: (request, signal, child = false) => new Promise((resolve, reject) => {
   const requestId = randomUUID();
   const identity = { runId: request.runId, sessionId: request.sessionId, requestId };
   const abort = () => { permits.delete(requestId); emit({ type: 'request_cancel', ...identity }); reject(new Error('请求已取消。')); };
@@ -22,7 +22,7 @@ const engine = new AgentEngine(emit, { acquireRequest: (request, signal) => new 
     resolve({ release: cooldownUntil => emit({ type: 'request_release', ...identity, cooldownUntil }) });
   } });
   signal.addEventListener('abort', abort, { once: true });
-  emit({ type: 'request_acquire', ...identity });
+  emit({ type: 'request_acquire', ...identity, child: child === true });
 }) });
 let shuttingDown = false;
 async function receive(value: unknown): Promise<void> {

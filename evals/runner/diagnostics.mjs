@@ -25,7 +25,7 @@ for (const [name,steps,expected] of cases) {
   await mkdir(trialDir,{recursive:true});
   const projectPath = join(trialDir,'worktree');
   const {prompt} = await prepareTask('cmd-01',projectPath);
-  const result = await drive({trialDir,projectPath,policy:'solo',prompt,send:scriptedActions(steps)});
+  const result = await drive({trialDir,projectPath,policy:'solo',prompt,send:scriptedActions(steps),offline:true});
   const log = await readFile(join(trialDir,'data','logs','agent-'+result.runId+'.jsonl'),'utf8');
   assert.doesNotMatch(log,/private_probe_word|option\.js|absent\.js|blocked\.js|endLine|我的密钥/);
   const ends = result.trace.filter(e=>e.type==='tool_end');

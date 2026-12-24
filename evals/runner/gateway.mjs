@@ -21,9 +21,9 @@ export function deepseekRequest(body, signal) {
 
 // No user-supplied URL or credentials cross the worker boundary. The exact same
 // gateway handles parent, child, SDK compaction and transport-level retries.
-export async function openGateway(ledger, send, privatePaths = []) {
+export async function openGateway(ledger, send, privatePaths = [], { observeRequest, requireUsage = false } = {}) {
   const token = randomUUID();
-  const state = { stop: null, status: null, truncated: 0 };
+  const state = { stop: null, status: null, truncated: 0, usageBlocked: false };
   const active = new Set();
   const server = createServer(async (req, res) => {
     function reject(code, msg) {
@@ -35,6 +35,7 @@ export async function openGateway(ledger, send, privatePaths = []) {
     if (state.stop) return reject(403, state.stop);
     const abort = new AbortController();
     let finished = false;
+    let endRequest;
     active.add(abort);
     res.once('close', () => { if (!res.writableFinished) abort.abort(); });
     try {
@@ -65,13 +66,23 @@ export async function openGateway(ledger, send, privatePaths = []) {
       // Text only. Bound token expansion by UTF-8 bytes, with template overhead
       // per message/tool and a fixed margin. Reject oversize requests locally.
       const bound = Buffer.byteLength(body) + 4096 + 128 * (payload.messages.length + (payload.tools?.length ?? 0));
+      // A sibling may have stopped the run while this request body was arriving.
+      if (state.stop) return reject(403, state.stop);
       const id = bound <= 600000 ? ledger.reserve(bound, MAX_OUTPUT) : null;
       if (!id) { state.stop = 'budget'; return reject(403, state.stop); }
+      function settle(usage) {
+        if (!ledger.settle(id, usage) && requireUsage) {
+          state.usageBlocked = true;
+          state.stop ??= 'budget';
+        }
+      }
+      endRequest = observeRequest?.();
       const upstream = await send(body, AbortSignal.any([abort.signal, AbortSignal.timeout(120000)]));
       state.status = upstream.status;
       if (!upstream.ok) {
         await upstream.body?.cancel();
-        if (upstream.status !== 429) state.stop = 'provider_' + upstream.status;
+        if (upstream.status !== 429 || requireUsage) state.stop ??= 'provider_' + upstream.status;
+        if (upstream.status === 429 && requireUsage) res.setHeader('x-should-retry', 'false');
         return reject(upstream.status, 'Provider HTTP ' + upstream.status);
       }
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
@@ -87,7 +98,7 @@ export async function openGateway(ledger, send, privatePaths = []) {
           if (value === '[DONE]') {
             // The SDK may cancel as soon as it sees this chunk, before HTTP EOF.
             // Persist the receipt first. A missing usage frame still holds the reservation.
-            ledger.settle(id, usage);
+            settle(usage);
             res.end(chunk);
             finished = true;
             return;
@@ -101,15 +112,15 @@ export async function openGateway(ledger, send, privatePaths = []) {
         res.write(chunk);
       }
       if (pending.trim() !== 'data: [DONE]') throw Error('Incomplete stream');
-      ledger.settle(id, usage);
+      settle(usage);
       res.end();
     } catch {
       // Leaving for-await can reject during iterator cleanup after the SSE response ended.
       if (finished) return;
-      state.stop = 'transport';
+      state.stop ??= 'transport';
       if (res.headersSent) res.destroy();
       else reject(502, 'Evaluation transport stopped. Check endpoint and budget ledger.');
-    } finally { active.delete(abort); }
+    } finally { active.delete(abort); endRequest?.(); }
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');

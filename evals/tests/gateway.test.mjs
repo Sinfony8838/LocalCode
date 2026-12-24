@@ -39,9 +39,9 @@ test('official API path and identity, no silent model fallback or redirected cre
     'https://api.deepseek.com/chat/completions']);
 });
 
-async function broker(t, send) {
+async function broker(t, send, options) {
   const ledger = new Budget(path.join(await temp(t),'requests.json'));
-  const gw = await openGateway(ledger, send);
+  const gw = await openGateway(ledger, send, [], options);
   t.after(() => gw.close());
   const post = (key = gw.token, model = MODEL) => fetch(gw.url+'/chat/completions',{
     method:'POST',headers:{authorization:'Bearer '+key},
@@ -75,6 +75,45 @@ test('retry, cache-aware settlement, usage-less and length-limited responses sha
   assert.equal(gw.state.truncated,1);
 });
 const receipt = 'data: {"usage":{"prompt_tokens":50,"completion_tokens":5},"choices":[]}\r\n\r\n';
+for (const ending of ['data: [DONE]\n\n', 'data: [DONE]']) {
+  test('dynamic trials retain missing receipts and deny further requests at ' + JSON.stringify(ending), async t => {
+    const { post, ledger, gw } = await broker(t, async () => new Response(ending), { requireUsage: true });
+    await (await post()).text();
+    assert.equal(gw.state.usageBlocked, true);
+    assert.equal(gw.state.stop, 'budget');
+    assert.equal(ledger.rows[0].charged, null);
+    assert.equal(ledger.committed, ledger.rows[0].reserved);
+    assert.equal((await post()).status, 403);
+    assert.equal(ledger.rows.length, 1);
+  });
+}
+test('a dynamic sibling can settle its existing reservation after a missing receipt', async t => {
+  const pending = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  let calls = 0;
+  const { post, ledger, gw } = await broker(t, async () => {
+    if (++calls === 1) { started.resolve(); return pending.promise; }
+    return new Response('data: [DONE]\n\n');
+  }, { requireUsage: true });
+  const first = post();
+  await started.promise;
+  await (await post()).text();
+  assert.equal((await post()).status, 403);
+  pending.resolve(new Response(receipt + 'data: [DONE]\n\n'));
+  await (await first).text();
+  assert.equal(gw.state.usageBlocked, true);
+  assert.equal(calls, 2);
+  assert.deepEqual(ledger.rows.map(r => r.charged), [cost(50,5), null]);
+});
+test('dynamic 429 response cannot silently retry on an unsettled reservation', async t => {
+  const { post, ledger, gw } = await broker(t, async () => new Response(null, { status: 429 }), { requireUsage: true });
+  const result = await post();
+  assert.equal(result.headers.get('x-should-retry'), 'false');
+  assert.equal(gw.state.stop, 'provider_429');
+  assert.equal((await post()).status, 403);
+  assert.equal(ledger.rows.length, 1);
+  assert.equal(ledger.rows[0].charged, null);
+});
 for (const cleanupError of [false, true]) {
   test('settles at split DONE before SDK cancellation or HTTP EOF' +
     (cleanupError ? ' even when stream cleanup throws' : ''), async t => {

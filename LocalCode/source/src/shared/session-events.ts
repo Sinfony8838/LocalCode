@@ -46,6 +46,12 @@ export function reduceAgentEvent(session: SessionView, event: AgentEvent): Sessi
       else next.messages.push({ id: event.messageId, role: 'assistant', text: event.text, createdAt: at, runId: event.runId });
       if (activeRun && event.text.trim()) activeRun.finalMessageId = event.messageId;
       break;
+    case 'child_usage':
+      // Parallel children report a per-run high-water mark, never a delta.
+      if (activeRun && Number.isSafeInteger(event.used) && event.used > (activeRun.childToolCalls ?? 0)) {
+        activeRun.childToolCalls = event.used;
+      }
+      break;
     case 'tool_start':
       if (activeRun) delete activeRun.finalMessageId;
       next.tools.push({ id: event.toolCallId, runId: event.runId, name: event.name, args: event.args, createdAt: at, status: 'running' }); break;

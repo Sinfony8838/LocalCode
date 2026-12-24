@@ -3,6 +3,7 @@ import React, { useState } from 'react';
 import { ChevronDown, Files } from 'lucide-react';
 import type { RunSummary as Summary, SessionView } from '../shared/contracts';
 import { ArtifactLink } from './Artifacts';
+import { agentModeLabel } from './AgentModePicker';
 
 export function runDuration(ms = 0) {
   const seconds = Math.max(0, Math.floor(ms / 1000));
@@ -15,6 +16,7 @@ export function RunTiming({ run }: { run: Summary }) {
   return <div className={`run-timing ${run.status}`}>
     {run.status !== 'completed' && <><span>{run.status === 'failed' ? t('本轮运行失败') : t('本轮已停止')}</span><span aria-hidden="true">·</span></>}
     <span>{t('用时 {duration}', { duration: runDuration(run.durationMs) })}</span>
+    {(run.agentMode === 'auto' || run.agentMode === 'ultra') && <span>· {agentModeLabel(run.agentMode)} · {t('子 Agent 工具调用 {count} 次', { count: run.childToolCalls ?? 0 })}</span>}
   </div>;
 }
 
@@ -33,6 +35,7 @@ export function RecoveryCard({session, pending, onContinue, onReview}: {
   };
   return <section className="recovery-card" aria-label={t('中断恢复')}>
     <strong>{t('任务意外中断，已暂停')}</strong>
+    <span>{t('续做沿用调度档位 {mode}', { mode: agentModeLabel(last.agentMode) })}</span>
     <span>{t('上次确认的操作')} · {confirmed ? describe(confirmed) : t('无')}</span>
     {pendingCalls.map((call, i) => <span key={i}>{t('待核验')} · {describe(call)}</span>)}
     <span>{last.recoveryVersion === 1 ? t('继续前会核验文件。遇到冲突将暂停，不会重放命令。') : t('缺少单次写入记录，请先核对文件。')}</span>

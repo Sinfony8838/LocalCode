@@ -24,6 +24,7 @@ export {
   type ResolveTargetFn,
   type SearchExecutionResult,
   type SearchObservedLine,
+  type SearchOptimizationFlags,
   type SearchParams,
 } from './search-engine.js';
 export {

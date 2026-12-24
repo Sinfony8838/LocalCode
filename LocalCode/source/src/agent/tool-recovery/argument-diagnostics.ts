@@ -247,6 +247,12 @@ export function diagnoseToolArguments(toolName: string, schema: TSchema, args: u
       } else if ((spec.minimum !== undefined && value < spec.minimum) || (spec.maximum !== undefined && value > spec.maximum)) {
         suggestions.push(`参数 "${key}" 超出允许范围（${range}）。`);
       }
+    } else if (spec.type === 'number') {
+      if (typeof value !== 'number' || !Number.isFinite(value)) {
+        suggestions.push(`参数 "${key}" 必须是有限数字${range ? `（范围 ${range}）` : ''}。`);
+      } else if ((spec.minimum !== undefined && value < spec.minimum) || (spec.maximum !== undefined && value > spec.maximum)) {
+        suggestions.push(`参数 "${key}" 超出允许范围（${range}）。`);
+      }
     } else if (spec.type === 'string') {
       if (typeof value !== 'string') {
         suggestions.push(`参数 "${key}" 必须是字符串。`);
@@ -257,12 +263,42 @@ export function diagnoseToolArguments(toolName: string, schema: TSchema, args: u
       }
     } else if (spec.type === 'boolean' && typeof value !== 'boolean') {
       suggestions.push(`参数 "${key}" 必须是布尔值（true/false）。`);
-    } else if (spec.type === 'array' && !Array.isArray(value)) {
-      suggestions.push(`参数 "${key}" 必须是数组。`);
+    } else if (spec.type === 'array') {
+      if (!Array.isArray(value)) {
+        suggestions.push(`参数 "${key}" 必须是数组。`);
+      } else if (spec.minItems !== undefined && value.length < spec.minItems) {
+        suggestions.push(`参数 "${key}" 至少需要 ${spec.minItems} 项。`);
+      } else if (spec.maxItems !== undefined && value.length > spec.maxItems) {
+        suggestions.push(`参数 "${key}" 最多允许 ${spec.maxItems} 项。`);
+      } else if (toolName === 'edit_file' && key === 'edits') {
+        for (let i = 0; i < Math.min(value.length, 3); i++) {
+          const item = value[i];
+          if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+          const itemRec = item as Record<string, unknown>;
+          for (const itemKey of Object.keys(itemRec)) {
+            if (itemKey === 'oldText' || itemKey === 'newText') continue;
+            const mapped = Object.hasOwn(aliasMap, itemKey.toLowerCase()) ? aliasMap[itemKey.toLowerCase()] : undefined;
+            if (mapped === 'oldText' || mapped === 'newText') {
+              suggestions.push(`edits[${i}] 中的未知字段 "${itemKey}"：请改用 "${mapped}"。`);
+            }
+          }
+        }
+      }
     } else if (Array.isArray(spec.anyOf)) {
       const expected = describeExpectedType(spec);
       const allowedValues = spec.anyOf.map(b => (b as { const?: unknown }).const).filter(v => v !== undefined);
       if (allowedValues.length && !allowedValues.includes(value)) {
+        if (toolName === 'search' && key === 'mode' && typeof value === 'string') {
+          const lower = value.toLowerCase();
+          if (lower === 'regex') {
+            suggestions.push('参数 "mode" 不支持 "regex"；正则搜索使用 mode: "content" 并设 isRegex: true。');
+            continue;
+          }
+          if (lower === 'files' || lower === 'file' || lower === 'filename' || lower === 'glob') {
+            suggestions.push(`参数 "mode" 不支持 "${value}"；按文件名查找使用 mode: "path"。`);
+            continue;
+          }
+        }
         suggestions.push(`参数 "${key}" 只能取 ${expected}。`);
       }
     }

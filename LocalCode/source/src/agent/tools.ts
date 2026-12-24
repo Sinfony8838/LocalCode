@@ -24,6 +24,8 @@ import {
   appendWarningToError,
   classifyToolError,
   classifyToolOutcome,
+  computeFailureSignature,
+  computeFailureSignatureCandidates,
   formatActionableToolError,
   formatArgumentValidationError,
   isAbortError,
@@ -543,20 +545,39 @@ export function createWorkspaceTools(ctx: WorkspaceToolContext): ToolDefinition[
       ...tool,
       async execute(id, args, signal, update, context) {
         ensureActive(signal);
+        const callKey = tool.name + ':' + createHash('sha256').update(canonicalToolArgs(args)).digest('hex');
+        const sigCandidates = computeFailureSignatureCandidates(tool.name, args);
+        const candidateSigList = [sigCandidates.pathSignature, sigCandidates.regexSignature].filter((s): s is string => Boolean(s));
         if (!Check(tool.parameters, args)) {
           const message = formatArgumentValidationError(tool.name, tool.parameters, args, 'tools');
+          try {
+            loopGuard.beforeCall(tool.name, callKey);
+          } catch (breakerError) {
+            const code = classifyToolError(breakerError);
+            ctx.onToolOutcome?.({
+              toolCallId: id,
+              toolName: tool.name,
+              ok: false,
+              code,
+              errorCode: code,
+              repeatCount: loopGuard.getStats().consecutiveRepeats,
+            });
+            throw breakerError;
+          }
+          const tracked = loopGuard.afterFailure(tool.name, callKey, 'invalid_arguments');
           ctx.onToolOutcome?.({
             toolCallId: id,
             toolName: tool.name,
             ok: false,
             code: 'invalid_arguments',
             errorCode: 'invalid_arguments',
+            repeatCount: tracked.failCount,
           });
-          throw new ToolExecutionError('invalid_arguments', message);
+          const err = new ToolExecutionError('invalid_arguments', message);
+          throw tracked.warning ? appendWarningToError(err, tracked.warning) : err;
         }
-        const callKey = tool.name + ':' + createHash('sha256').update(canonicalToolArgs(args)).digest('hex');
         try {
-          loopGuard.beforeCall(tool.name, callKey);
+          loopGuard.beforeCall(tool.name, callKey, candidateSigList);
         } catch (breakerError) {
           const code = classifyToolError(breakerError);
           ctx.onToolOutcome?.({
@@ -572,7 +593,7 @@ export function createWorkspaceTools(ctx: WorkspaceToolContext): ToolDefinition[
         try {
           const out = await tool.execute(id, args, signal, update, context);
           const outcome = classifyToolOutcome(tool.name, false, out);
-          const { warning, repeatCount } = loopGuard.afterSuccess(tool.name, callKey, outcome.code);
+          const { warning, repeatCount } = loopGuard.afterSuccess(tool.name, callKey, outcome.code, candidateSigList);
           if (warning && Array.isArray(out.content) && out.content[0]?.type === 'text') {
             out.content[0].text += warning;
           }
@@ -595,7 +616,8 @@ export function createWorkspaceTools(ctx: WorkspaceToolContext): ToolDefinition[
           let warning: string | undefined;
           let failCount = 1;
           if (errorCode !== 'cancelled' && errorCode !== 'budget_exhausted') {
-            const tracked = loopGuard.afterFailure(tool.name, callKey, errorCode);
+            const sig = computeFailureSignature(tool.name, args, errorCode);
+            const tracked = loopGuard.afterFailure(tool.name, callKey, errorCode, sig);
             warning = tracked.warning;
             failCount = tracked.failCount;
           }

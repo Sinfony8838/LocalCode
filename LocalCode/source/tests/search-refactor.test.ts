@@ -430,3 +430,140 @@ describe('P0: Regex safety, path mode, ranking, context merging, and error disti
     }
   });
 });
+
+describe('P1: Independently toggleable optimizations, exact parity, and bounded retention', () => {
+  it('produces identical text, details, and observedLines across all optimization flag combinations', async () => {
+    const { projectPath, ctx } = await createFixture();
+    await fs.writeFile(
+      path.join(projectPath, 'lib', 'crlf.js'),
+      [
+        'const before = 1;',
+        'export function targetToken() {',
+        '  return "TARGETTOKEN";',
+        '}',
+        `const overLong = "${'y'.repeat(350)} targetToken";`,
+        'const tail = 2;',
+      ].join('\r\n'),
+    );
+    // Line where token starts at 9998 and ends at 10009 (must NOT match 10,000-char scan window)
+    const boundaryLine = `${'a'.repeat(9998)}targetToken`;
+    await fs.writeFile(path.join(projectPath, 'lib', 'boundary.js'), `${boundaryLine}\nconst afterBoundary = "ok";\n`);
+
+    const queries = [
+      { query: 'targetToken', path: 'lib', contextLines: 1, maxResults: 20 },
+      { query: 'TARGETTOKEN', path: 'lib', caseSensitive: true, contextLines: 0, maxResults: 20 },
+      { query: 'target\\w+', path: 'lib', isRegex: true, contextLines: 1, maxResults: 20 },
+    ];
+    const flagSets = [
+      { fastBoundaryRead: false, fastLineScan: false, boundedRetention: false },
+      { fastBoundaryRead: true, fastLineScan: false, boundedRetention: false },
+      { fastBoundaryRead: false, fastLineScan: true, boundedRetention: false },
+      { fastBoundaryRead: false, fastLineScan: false, boundedRetention: true },
+      { fastBoundaryRead: true, fastLineScan: true, boundedRetention: true },
+    ];
+
+    for (const q of queries) {
+      const results = [];
+      for (const optimizations of flagSets) {
+        results.push(await executeWorkspaceSearch(ctx, q, {
+          toolCallId: 'opt-parity',
+          ensureActive: () => {},
+          resolve: (input, opts) => resolveResource(ctx, input, opts),
+          optimizations,
+        }));
+      }
+      const baseline = results[0];
+      for (let i = 1; i < results.length; i++) {
+        expect(results[i].text).toBe(baseline.text);
+        expect(results[i].details).toEqual(baseline.details);
+        expect(results[i].observedLines.map(o => ({
+          file: o.file,
+          number: o.number,
+          complete: o.complete,
+          rendered: o.rendered,
+          offset: o.offset,
+        }))).toEqual(baseline.observedLines.map(o => ({
+          file: o.file,
+          number: o.number,
+          complete: o.complete,
+          rendered: o.rendered,
+          offset: o.offset,
+        })));
+      }
+      expect(baseline.text).not.toContain('boundary.js');
+    }
+
+    // Verify complete-line observeSource invariant still excludes >300-char lines in fast mode
+    const evidence = new SourceEvidence();
+    await runSearch({ ...ctx, observeSource: evidence.observe }, { query: 'targetToken', path: 'lib/crlf.js' });
+    const checked = await evidence.check('lib/crlf.js:2 lib/crlf.js:3 lib/crlf.js:5', 'lib', ctx, new AbortController().signal);
+    expect(checked).toEqual({ citationCount: 3, verifiedCount: 2 });
+  });
+
+  it.each([true, false])('charges binary reads and stops before exceeding the remaining bytes (cache %s)', async fastBoundaryRead => {
+    const { projectPath, ctx } = await createFixture();
+    const dir = path.join(projectPath, 'raw');
+    await fs.mkdir(dir);
+    for (const name of ['a', 'b', 'c']) await fs.writeFile(path.join(dir, name + '.txt'), Buffer.alloc(900));
+    const result = await executeWorkspaceSearch(ctx, { path: 'raw', query: 'target' }, {
+      toolCallId: 'binary-limit', ensureActive: () => {}, maxTotalReadBytes: 1000,
+      optimizations: { fastBoundaryRead }, resolve: (input, opts) => resolveResource(ctx, input, opts),
+    });
+    expect(result.details).toMatchObject({ scannedFiles: 0, skippedFiles: 1, truncated: true });
+  });
+
+  it('preserves literal Unicode matching and reports clipped lines without citing them', async () => {
+    const { projectPath, ctx } = await createFixture();
+    await fs.writeFile(path.join(projectPath, 'src', 'unicode.txt'), 'Kelvin\nİstanbul\nς\n' + 'x'.repeat(350) + 'tail_match\r');
+    const probe = (query: string) => executeWorkspaceSearch(ctx, { path: 'src', query }, {
+      toolCallId: 'unicode', ensureActive: () => {}, resolve: (input, opts) => resolveResource(ctx, input, opts),
+    });
+    expect((await probe('kelvin')).text).toContain('Kelvin');
+    expect((await probe('i')).text).toContain('İstanbul');
+    expect((await probe('σ')).details.empty).toBe(true);
+    const clipped = await probe('tail_match');
+    expect(clipped.details.truncated).toBe(true);
+    expect(clipped.observedLines).toEqual([]);
+  });
+
+  it('skips hardlinks and protected directories identically under fastBoundaryRead', async () => {
+    const { projectPath, ctx } = await createFixture();
+    const hardSrc = path.join(projectPath, 'lib', 'hard-src.js');
+    const hardLink = path.join(projectPath, 'lib', 'hard-link.js');
+    await fs.writeFile(hardSrc, 'export const HARDLINK_TOKEN = 1;\n');
+    let linked = false;
+    try {
+      await fs.link(hardSrc, hardLink);
+      linked = true;
+    } catch {
+      linked = false;
+    }
+
+    const privateData = path.join(projectPath, 'app-home', 'data');
+    await fs.mkdir(privateData, { recursive: true });
+    await fs.writeFile(path.join(privateData, 'secret.js'), 'export const HARDLINK_TOKEN = "SECRET";\n');
+    const isolatedCtx: WorkspaceToolContext = {
+      ...ctx,
+      ...workspaceContext(projectPath, privateData),
+    };
+
+    const fastRes = await executeWorkspaceSearch(isolatedCtx, { query: 'HARDLINK_TOKEN' }, {
+      toolCallId: 'fast-sec',
+      ensureActive: () => {},
+      resolve: (input, opts) => resolveResource(isolatedCtx, input, opts),
+      optimizations: { fastBoundaryRead: true, fastLineScan: true, boundedRetention: true },
+    });
+    const slowRes = await executeWorkspaceSearch(isolatedCtx, { query: 'HARDLINK_TOKEN' }, {
+      toolCallId: 'slow-sec',
+      ensureActive: () => {},
+      resolve: (input, opts) => resolveResource(isolatedCtx, input, opts),
+      optimizations: { fastBoundaryRead: false, fastLineScan: false, boundedRetention: false },
+    });
+    expect(fastRes.text).toBe(slowRes.text);
+    expect(fastRes.text).not.toContain('SECRET');
+    if (linked) {
+      expect(fastRes.text).not.toContain('hard-link.js');
+      expect(fastRes.text).not.toContain('hard-src.js');
+    }
+  });
+});

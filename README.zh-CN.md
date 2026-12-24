@@ -8,7 +8,9 @@
 
 本仓库公开完整应用架构、源码、测试、依赖锁及一键部署脚本。
 
-**源码 0.2.15** 支持文件与目录搜索、参数纠错、重复失败检测和只读调查范围校验。[工程评测](evals/ENGINEERING.zh-CN.md)含 12 道新题、三种策略、脱敏轨迹与补丁复判。首轮真实试跑允许委派的 4 次尝试均未发起申请，暂无策略优势结论。[演示与验收结果](docs/AGENT_INTERVIEW.zh-CN.md) · [更新日志](CHANGELOG.md) · [使用说明](LocalCode/source/docs/AGENT_MODES.md) · [开源实现来源](LocalCode/source/THIRD_PARTY_NOTICES.md)
+**源码 0.2.16** 新增按会话保存的 Agent 调度。新项目会话默认 Auto（High），可用 Off 关闭，或用 Ultra 优先并行调查和复核。子 Agent 只读，可能增加模型请求。缺少档位记录的旧会话默认 Off。[使用说明](LocalCode/source/docs/AGENT_MODES.md) · [更新日志](CHANGELOG.md) · [开源实现来源](LocalCode/source/THIRD_PARTY_NOTICES.md)
+
+[五组离线演示](evals/DISPATCH.zh-CN.md)区分主模型申请、系统启动、请求重叠和实际交付的引用。[12 题工程矩阵](evals/ENGINEERING.zh-CN.md)保留原有三组对照。旧版真实试跑允许委派的 4 次尝试均未申请，动态调度的实际收益仍待验证。[演示与验收结果](docs/AGENT_INTERVIEW.zh-CN.md)
 
 “设置 → 桌宠”提供预览与自定义宠物库。通过专用 `create-desktop-pet` Skill，可在项目中使用所选聊天模型组织制作流程，并调用独立图片 API 生成、校验和预览图集，再导入为自己的桌宠。公开构建不附带第三方角色素材。详见[自定义桌宠](docs/CUSTOM_PETS.md#中文使用说明)。
 

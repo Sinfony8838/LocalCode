@@ -1,4 +1,11 @@
 export const agentModeTranslations: Record<string, readonly [string, string, string]> = {
+  "Agent 调度": ["Agent scheduling", "エージェントの割り当て", "에이전트 스케줄링"],
+  "Auto（High）": ["Auto (High)", "Auto（High）", "Auto (High)"],
+  "仅使用主 Agent": ["Main agent only", "メインエージェントのみ", "기본 에이전트만 사용"],
+  "按需调查，可能增加模型请求": ["Investigates as needed. May send extra model requests.", "必要に応じて調査します。モデルへのリクエストが増える場合があります。", "필요시 조사합니다. 모델 요청이 늘어날 수 있습니다."],
+  "优先并行调查和复核，可能增加模型请求": ["Prioritizes parallel investigation and review. May send extra model requests.", "並行調査と再確認を優先します。モデルへのリクエストが増える場合があります。", "병렬 조사와 검토를 우선합니다. 모델 요청이 늘어날 수 있습니다."],
+  "子 Agent 工具调用 {count} 次": ["Subagent tool calls: {count}", "サブエージェントのツール呼び出し {count} 回", "하위 에이전트 도구 호출 {count}회"],
+  "续做沿用调度档位 {mode}": ["Resuming keeps the {mode} scheduling mode.", "再開時は割り当て設定 {mode} を引き継ぎます。", "재개 시 {mode} 스케줄링 모드를 유지합니다."],
   "请求批准": [
     "Ask for approval",
     "承認を求める",

@@ -169,6 +169,35 @@ describe('journal and safe undo', () => {
     expect(await fs.readFile(file)).toEqual(original); expect(await getChanges(f, f.sessionId)).toEqual([]);
   });
 
+  it('protects edits and undo history when two sessions work from the same file snapshot', async () => {
+    const first = await fixture();
+    const second = { ...workspaceContext(first.projectPath, first.dataDir), sessionId: 'other-session', runId: 'other-run' };
+    const relativePath = 'shared.ts';
+    const file = path.join(first.projectPath, relativePath);
+    const original = Buffer.from('\ufeff// 原始内容  \r\nconst value = 0;\r\n');
+    await fs.writeFile(file, original);
+    const [snapshot, stale] = await Promise.all([first, second].map(ctx => readWorkspaceText(ctx, relativePath)));
+    const v1 = 'const value = 1;\n', v2 = 'const value = 2;\n';
+    const writeSecond = (expectedText: string) => writeWorkspaceText({ ...second, relativePath, content: v2, expectedText });
+
+    await first.write(relativePath, v1, snapshot);
+    await expect(writeSecond(stale)).rejects.toThrow(/读取后已变化/);
+    expect(await fs.readFile(file, 'utf8')).toBe(v1);
+    expect(await getChanges(second, second.sessionId)).toEqual([]);
+
+    await writeSecond(await readWorkspaceText(second, relativePath));
+    await expect(first.write(relativePath, 'overwrite', v2)).rejects.toThrow(/新修改/);
+    await expect(undoChange(first, first.sessionId, relativePath)).rejects.toThrow(/撤销冲突/);
+    expect(await fs.readFile(file, 'utf8')).toBe(v2);
+    expect(await getChanges(first, first.sessionId)).toMatchObject([{ before: original.toString(), after: v1, conflict: true }]);
+    expect(await getChanges(second, second.sessionId)).toMatchObject([{ before: v1, after: v2, conflict: false }]);
+
+    await undoChange(second, second.sessionId, relativePath);
+    expect(await fs.readFile(file, 'utf8')).toBe(v1);
+    await undoChange(first, first.sessionId, relativePath);
+    expect(await fs.readFile(file)).toEqual(original);
+  });
+
   it('preserves both the agent result and newer user edits when undo conflicts', async () => {
     const f = await fixture(); const file = path.join(f.projectPath, 'code.ts'); await fs.writeFile(file, 'original');
     await f.write('code.ts', 'agent'); await fs.writeFile(file, 'user after agent');
@@ -200,6 +229,35 @@ describe('journal and safe undo', () => {
 });
 
 describe('tool validation and context budget', () => {
+  it.each([
+    ['absent', /不匹配/],
+    ['duplicate', /出现多次/],
+  ] as const)('keeps original bytes and an empty journal when a later edit hunk is %s', async (oldText, reason) => {
+    const f = await fixture();
+    const file = path.join(f.projectPath, 'mixed.txt');
+    const original = Buffer.from('\ufeff标题  \r\nfirst\r\nduplicate\n末尾\t\r\nduplicate');
+    await fs.writeFile(file, original);
+    const emit = vi.fn(), onFileModified = vi.fn();
+    const edit = createWorkspaceTools({ ...f, maxResultChars: 500, emit, onFileModified, requestApproval: async () => true })
+      .find(t => t.name === 'edit_file')!;
+    const apply = (id: string, target: string) => edit.execute(id, {
+      path: 'mixed.txt', edits: [{ oldText: 'first', newText: 'changed' }, { oldText: target, newText: 'last' }],
+    }, undefined, undefined, {} as never);
+
+    await expect(apply('invalid', oldText)).rejects.toThrow(reason);
+    expect(await fs.readFile(file)).toEqual(original);
+    expect(await getChanges(f, f.sessionId)).toEqual([]);
+    expect(onFileModified).not.toHaveBeenCalled();
+    expect(emit).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'changes_updated' }));
+
+    // A valid retry commits both hunks together without normalizing untouched bytes.
+    await apply('retry', '末尾');
+    expect(await fs.readFile(file)).toEqual(Buffer.from('\ufeff标题  \r\nchanged\r\nduplicate\nlast\t\r\nduplicate'));
+    expect(onFileModified).toHaveBeenCalledTimes(1);
+    await undoChange(f, f.sessionId, 'mixed.txt');
+    expect(await fs.readFile(file)).toEqual(original);
+  });
+
   it('rejects invalid parameters and ambiguous replacement without side effects', async () => {
     const f = await fixture(); const tools = createWorkspaceTools({ ...f, maxResultChars: 500, emit: () => {}, requestApproval: async () => true });
     const write = tools.find(t => t.name === 'write_file')!;

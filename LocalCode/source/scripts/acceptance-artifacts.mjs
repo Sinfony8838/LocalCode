@@ -40,7 +40,9 @@ const server = http.createServer(async (req, res) => {
     if (next.tool) delta({ tool_calls: [{ index: 0, id: `fixture_call_${requests.length}`, type: 'function', function: { name: next.tool.name, arguments: JSON.stringify(next.tool.args) } }] });
     if (next.streamGate) await next.streamGate;
     if (res.destroyed) return;
-    delta({}, next.tool ? 'tool_calls' : 'stop'); res.write('data: [DONE]\n\n'); res.end();
+    delta({}, next.tool ? 'tool_calls' : 'stop');
+    res.write('data: {"id":"artifacts-fixture","object":"chat.completion.chunk","model":"fixture","choices":[],"usage":{"prompt_tokens":120,"completion_tokens":20}}\n\n');
+    res.write('data: [DONE]\n\n'); res.end();
   } catch (error) { fixtureErrors.push(error.stack); if (!res.headersSent) res.writeHead(500); res.end('fixture error'); }
 });
 server.listen(0, '127.0.0.1'); await once(server, 'listening');

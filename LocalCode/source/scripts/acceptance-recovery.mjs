@@ -75,7 +75,7 @@ try {
   const gate=new Promise(resolve=>{release=resolve;});
   const count=fixture.requests.length;
   fixture.queue.push({tool:{name:'edit_file',args:change('live')}},{gate,text:'never consumed'});
-  await api('send',{sessionId:ids.live,prompt:'Resume this live edit',...model});
+  await api('send',{sessionId:ids.live,prompt:'Resume this live edit',agentMode:'ultra',...model});
   await waitFor(async()=>fixture.requests.length===count+2 && (await state(ids.live)).tools.at(-1)?.status==='completed','first write');
   assert.equal(await contents('live'),expected);
   // On Windows Playwright may expose the launcher process rather than the actual Electron
@@ -91,7 +91,11 @@ try {
   await launch();
   const live = await state(ids.live);
   assert.equal(live.status,'interrupted');
+  assert.equal(live.runs.at(-1).agentMode,'ultra');
   await page.getByRole('button',{name:'核验并继续',exact:true}).waitFor();
+  await page.getByText('续做沿用调度档位 Ultra',{exact:true}).waitFor();
+  // A draft selection controls a new send only. Recovery retains the saved mode.
+  await page.getByRole('combobox',{name:'Agent 调度',exact:true}).selectOption('off');
   assert.equal(fixture.requests.length,previous);
   // The model attempts the same insert under a new run. The file guard must reject it.
   fixture.queue.push({tool:{name:'edit_file',args:change('live')}},{text:'verified'});
@@ -99,6 +103,7 @@ try {
   await waitFor(async()=> (await state(ids.live)).runId!==live.runId,'fresh run');
   const completed=await settle(ids.live);
   assert.equal(completed.runs.at(-1).resumedFrom,live.runId);
+  assert.equal(completed.runs.at(-1).agentMode,'ultra');
   assert.equal(completed.tools.at(-1).isError,true);
   assert.equal(await contents('live'),expected);
   await undo(ids.live,'live.txt');
@@ -138,7 +143,22 @@ try {
     assert.equal(await contents(name),name==='before'?original:expected);
     if(name==='user') await fs.writeFile(path.join(project,name+'.txt'),'user-owned');
   }
+  // Use production events for duplicate/out-of-order child counters, then
+  // restart through Electron. Parent calls and child calls share one allowance.
+  const budgetSession = await store.createSession(p.id);
+  const budgetRun = await store.beginRun(budgetSession.id,'Check budget',model.providerId,model.modelId,{agentMode:'auto',toolAllowance:12});
+  const receipt = {sessionId:budgetSession.id,runId:budgetRun.runId};
+  for(let i=1;i<=3;i++) {
+    await store.event({...receipt,type:'tool_start',toolCallId:'r'+i,name:'read_file',args:{path:'normal.txt'}});
+    await store.event({...receipt,type:'tool_result',toolCallId:'r'+i,isError:false,result:expected});
+  }
+  for(const used of [1,2,4,3,4]) await store.event({...receipt,type:'child_usage',used});
   await store.flush();
+  // Simulate a pre-scheduling task in this isolated home only.
+  const index = JSON.parse(await fs.readFile(store.indexFile,'utf8'));
+  const older=index.sessions.find(s=>s.id===ids.after);
+  delete older.agentMode; delete older.runs.at(-1).agentMode; delete older.runs.at(-1).childToolCalls;
+  await fs.writeFile(store.indexFile,JSON.stringify(index));
   const preflight = fixture.requests.length;
   await launch();
   assert.equal(fixture.requests.length,preflight);
@@ -168,6 +188,7 @@ try {
     assert.equal(next.runs.at(-1).resumedFrom,s.runId);
     assert.deepEqual(next.runs.at(-1).repairedWrites,name==='before'?[name+'.txt']:[]);
     assert.equal(next.runs.at(-1).toolAllowance,99);
+    assert.equal(next.runs.at(-1).agentMode,name==='after'?'off':'auto');
     if(name==='before') {
       const finished=await waitFor(async()=>{const current=await state(sessionId);return current.goal.status==='complete' && current;},'goal persisted');
       assert(finished.goal.activeMs>=74123);
@@ -177,6 +198,20 @@ try {
     await undo(sessionId,name+'.txt'); assert.equal(await contents(name),original);
     results.recovered.push(name);
   }
+  const budgetState=await state(budgetSession.id);
+  assert.equal(budgetState.status,'interrupted');
+  assert.equal(budgetState.runs.at(-1).childToolCalls,4);
+  const checkpoint=fixture.requests.length;
+  await assert.rejects(()=>api('resumeInterrupted',{...receipt,...model,agentMode:'ultra'}));
+  assert.equal(fixture.requests.length,checkpoint);
+  fixture.queue.push({text:'continue with the remaining allowance'});
+  await api('resumeInterrupted',{...receipt,...model});
+  const resumedBudget=(await settle(budgetSession.id)).runs.at(-1);
+  assert.equal(resumedBudget.agentMode,'auto');
+  assert.equal(resumedBudget.toolAllowance,5);
+  assert.equal(resumedBudget.childToolCalls,0);
+  assert.equal(fixture.requests.length,checkpoint+1);
+  results.scheduling={live:'ultra',legacy:'off',allowance:12,parent:3,child:4,remaining:resumedBudget.toolAllowance};
   assert.deepEqual(pageErrors,[]);
   assert.deepEqual(fixture.errors,[]);
   const report={...results,recoverableTotal:3,pauseTotal:3};

@@ -11,6 +11,7 @@ const projectPath = path.join(root, 'project'), externalPath = path.join(root, '
 await fs.mkdir(path.join(root, 'data'), {recursive:true}); await fs.mkdir(projectPath); await fs.mkdir(externalPath);
 await fs.writeFile(path.join(root, 'data/pets.json'),JSON.stringify({version:1,enabled:false}));
 await fs.writeFile(path.join(projectPath,'seed.txt'),'fixture seed');
+await fs.writeFile(path.join(projectPath,'details.txt'),'billing and compliance');
 const key = 'agent-modes-fixture-not-real'; const fixture = await providerFixture(key);
 const env = {...process.env,LOCALCODE_HOME:root,LOCALCODE_SKIP_OLLAMA_START:'1'}; delete env.ELECTRON_RUN_AS_NODE;
 const errors = [], checks = []; let app, page;
@@ -32,11 +33,71 @@ try {
   await api('saveProvider',{id:'text-only',name:'text-only',kind:'openai',baseUrl:fixture.baseUrl,model:'text',contextWindow:32768,maxTokens:1024,supportsImages:false,apiKey:key});
   await app.evaluate(({dialog},folder)=>{dialog.showOpenDialog=async()=>({canceled:false,filePaths:[folder]});},projectPath);
   project=await api('pickProject');
+  // Exercise the actual composer and worker through a loopback provider. The
+  // parent requests only read_file, never an explicit explore_codebase call.
+  await page.reload();
+  const input = page.getByLabel('任务输入',{exact:true});
+  const picker = page.getByRole('combobox',{name:'Agent 调度',exact:true});
+  await input.waitFor();
+  assert.equal(await picker.count(),0);
+  await page.getByRole('button',{name:'选择工作项目',exact:true}).click();
+  await page.getByRole('option',{name:project.name,exact:true}).click();
+  assert.equal(await picker.inputValue(),'auto');
+  assert.deepEqual(await picker.locator('option').allTextContents(),['Off','Auto（High）','Ultra']);
+  await page.getByRole('button',{name:'选择模型',exact:true}).click();
+  await page.getByRole('group',{name:'openai',exact:true}).getByRole('option').click();
+  let schedulingSession;
+  for (const [mode,children] of [['auto',1],['off',0],['ultra',2]]) {
+    if (mode!=='auto') await picker.selectOption(mode);
+    assert.equal(await picker.inputValue(),mode);
+    assert.equal((await page.locator('.agent-mode-picker').innerText()).includes('可能增加模型请求'),mode!=='off');
+    const before = fixture.requests.length;
+    const previousRun = schedulingSession?.runId;
+    let release;
+    const gate = new Promise(resolve=>{release=resolve;});
+    fixture.queue.push({tool:{name:'read_file',args:{path:'seed.txt'}}});
+    for (let i=0;i<children;i++) fixture.queue.push({gate,tool:{name:'read_file',args:{path:'details.txt'}}});
+    for (let i=0;i<children;i++) fixture.queue.push({text:'details.txt:1'});
+    fixture.queue.push({text:'checked '+mode});
+    await input.fill(mode==='auto'?'Check seed; verify billing':'Check billing; verify compliance');
+    await page.getByRole('button',{name:'发送任务',exact:true}).click();
+    try {
+      // Two held child requests must both reach the HTTP server before either
+      // response is released. Tool scheduling alone cannot pass this check.
+      await poll(()=>fixture.requests.length>=before+1+children,mode+' requests in flight',15000);
+      if(children) assert.equal(await picker.isDisabled(),true);
+    } finally { release(); }
+    if(!schedulingSession) schedulingSession=(await api('bootstrap')).sessions[0];
+    await poll(async()=>(await chat(schedulingSession.id)).runId!==previousRun,'new scheduling run');
+    schedulingSession=await settle(schedulingSession.id);
+    assert.equal(schedulingSession.agentMode, mode);
+    assert.equal(schedulingSession.runs.at(-1).agentMode, mode);
+    assert.equal(schedulingSession.runs.at(-1).childToolCalls, children);
+    const requests=fixture.requests.slice(before);
+    assert.equal(requests.length,2+2*children);
+    const tools=request=>request.body.tools.map(t=>t.function.name);
+    assert.equal(tools(requests[0]).includes('explore_codebase'),mode!=='off');
+    assert(requests.every(r=>r.body.model==='mock' && r.body.reasoning_effort!=='ultra'));
+    for (const child of requests.slice(1,1+children)) {
+      assert(tools(child).includes('read_file'));
+      assert(!tools(child).some(name=>['write_file','edit_file','powershell','explore_codebase'].includes(name)));
+    }
+    if(children) assert(JSON.stringify(requests.at(-1).body.messages).includes('details.txt:1'));
+    await poll(()=>picker.isEnabled(),'composer ready');
+  }
+  await page.reload(); await input.waitFor();
+  assert.equal(await picker.inputValue(),'ultra');
+  await page.screenshot({path:path.join(root,'scheduling.png')});
+  await page.getByRole('button',{name:'新建任务',exact:true}).click();
+  assert.equal(await picker.count(),0);
+  checks.push('Auto (High), Off and Ultra persisted through the real composer; 1/0/2 read-only child tools; two Ultra HTTP requests held concurrently; no scheduling in projectless UI');
   const png=(await fs.readFile('src/renderer/public/branding/localcode-logo.png')).toString('base64');
   for(const kind of ['openai','anthropic','responses']) {
     const s=await api('createSession',null); const [image]=await api('importAttachments',{draftKey:s.id,files:[{name:'reference.png',data:png}]});
     fixture.queue.push({text:'图片已收到。'}); const before=fixture.requests.length;
-    await api('send',{sessionId:s.id,prompt:'',providerId:kind,attachmentIds:[image.id]}); const done=await settle(s.id);
+    await api('send',{sessionId:s.id,prompt:'',providerId:kind,attachmentIds:[image.id],agentMode:'ultra'}); const done=await settle(s.id);
+    assert.equal(done.agentMode,'off'); assert.equal(done.runs.at(-1).agentMode,'off');
+    assert.equal(done.runs.at(-1).childToolCalls,0);
     assert.equal(done.messages[0].attachments[0].id,image.id);
     const body=JSON.stringify(fixture.requests[before].body);
     assert.match(body,kind==='responses'?/input_image/:kind==='anthropic'?/"type":"image"/:/image_url/);
@@ -125,7 +186,13 @@ try {
   // Production has no clock override or test-only IPC that can bypass a budget.
   const indexPath=path.join(root,'data/index.json');const persisted=JSON.parse(await fs.readFile(indexPath,'utf8'));
   const timedSession=persisted.sessions.find(s=>s.id===paused.id);timedSession.goal.activeMs=timedSession.goal.budgetMs-2000;timedSession.approvalMode='full';
+  delete persisted.sessions.find(s=>s.id===other.id).agentMode;
   await fs.writeFile(indexPath,JSON.stringify(persisted));await launch();
+  assert.equal((await chat(other.id)).agentMode,'off');
+  const restored=await chat(schedulingSession.id);
+  assert.equal(restored.agentMode,'ultra');
+  assert.deepEqual(restored.runs.map(r=>[r.agentMode,r.childToolCalls]),[['auto',1],['off',0],['ultra',2]]);
+  checks.push('restart preserves scheduling and actual child usage; legacy conversations and projectless sends stay Off');
   assert.equal((await chat(paused.id)).goal.status,'paused');assert.equal((await chat(paused.id)).approval,undefined);
   fixture.queue.push({tool:{name:'powershell',args:{command:'Start-Sleep -Seconds 30'}}});
   await api('controlGoal',{sessionId:paused.id,goalId:beforePause.goal.id,action:'resume'});

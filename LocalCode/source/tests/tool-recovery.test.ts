@@ -266,4 +266,102 @@ describe('P1: Cross-tool path_type guidance, beforeTool ordering, and privacy-sa
         .toMatchObject({ code: expected, toolName, isError: true });
     }
   });
+
+  it('suppresses repeated deterministic failures across varying args while preserving first correction opportunity', async () => {
+    const { ctx } = await createFixture();
+    const tools = createWorkspaceTools(ctx);
+    const searchTool = tools.find(t => t.name === 'search')!;
+
+    // 1st not_found on missing path: actionable message, NO <loop-warning>
+    let firstMsg = '';
+    try {
+      await searchTool.execute('s1', { query: 'alpha', path: 'src/missing.ts' }, undefined, undefined, {} as never);
+    } catch (e) {
+      firstMsg = (e as Error).message;
+    }
+    expect(firstMsg).toContain('未自动扩大范围');
+    expect(firstMsg).not.toContain('<loop-warning>');
+
+    // 2nd not_found on normalized same path (./src/missing.ts) with DIFFERENT query: warns
+    let secondMsg = '';
+    try {
+      await searchTool.execute('s2', { query: 'beta', path: './src/missing.ts' }, undefined, undefined, {} as never);
+    } catch (e) {
+      secondMsg = (e as Error).message;
+    }
+    expect(secondMsg).toContain('<loop-warning>');
+
+    // 3rd attempt on same missing path with yet another query: trips repeated_call
+    await expect(
+      searchTool.execute('s3', { query: 'gamma', path: 'src/missing.ts' }, undefined, undefined, {} as never),
+    ).rejects.toMatchObject({ name: 'ToolExecutionError', errorCode: 'repeated_call' });
+
+    // Different valid path is NOT suppressed
+    const valid = await searchTool.execute('s4', { query: 'main', path: 'src/app.ts' }, undefined, undefined, {} as never);
+    expect((valid.content[0] as { text: string }).text).toContain('src/app.ts:1:');
+
+    // Switching invalid regex to literal is NOT suppressed
+    await expect(searchTool.execute('r1', { query: '[unclosed', isRegex: true, path: 'src' }, undefined, undefined, {} as never))
+      .rejects.toMatchObject({ errorCode: 'invalid_regex' });
+    await expect(searchTool.execute('r2', { query: '[unclosed', isRegex: true, path: 'src/app.ts' }, undefined, undefined, {} as never))
+      .rejects.toMatchObject({ errorCode: 'invalid_regex' });
+    await expect(searchTool.execute('r3', { query: '[unclosed', isRegex: true, path: 'src/app.ts' }, undefined, undefined, {} as never))
+      .rejects.toMatchObject({ errorCode: 'repeated_call' });
+    const literal = await searchTool.execute('r4', { query: '[unclosed', isRegex: false, path: 'src/app.ts' }, undefined, undefined, {} as never);
+    expect(literal.details).toMatchObject({ code: 'no_results', empty: true });
+  });
+
+  it('tracks repeated invalid_arguments without warning on the first correction attempt', async () => {
+    const { ctx } = await createFixture();
+    const searchTool = createWorkspaceTools(ctx).find(t => t.name === 'search')!;
+
+    let msg1 = '';
+    try {
+      await searchTool.execute('ia1', { pattern: 'main' }, undefined, undefined, {} as never);
+    } catch (e) {
+      msg1 = (e as Error).message;
+    }
+    expect(msg1).toContain('参数无效');
+    expect(msg1).not.toContain('<loop-warning>');
+
+    let msg2 = '';
+    try {
+      await searchTool.execute('ia2', { pattern: 'main' }, undefined, undefined, {} as never);
+    } catch (e) {
+      msg2 = (e as Error).message;
+    }
+    expect(msg2).toContain('<loop-warning>');
+
+    await expect(searchTool.execute('ia3', { pattern: 'main' }, undefined, undefined, {} as never))
+      .rejects.toMatchObject({ errorCode: 'repeated_call' });
+  });
+
+  it('diagnoses search.mode mistakes, nested edits aliases, and array minItems bounds', () => {
+    const searchSchema = Type.Object(
+      {
+        query: Type.String({ minLength: 1 }),
+        mode: Type.Optional(Type.Union([Type.Literal('content'), Type.Literal('path')])),
+      },
+      { additionalProperties: false },
+    );
+    expect(diagnoseToolArguments('search', searchSchema, { query: 'x', mode: 'regex' }).suggestions.join(' '))
+      .toContain('isRegex: true');
+    expect(diagnoseToolArguments('search', searchSchema, { query: 'x', mode: 'files' }).suggestions.join(' '))
+      .toContain('mode: "path"');
+
+    const editSchema = Type.Object(
+      {
+        path: Type.String({ minLength: 1 }),
+        edits: Type.Optional(Type.Array(Type.Object({
+          oldText: Type.String({ minLength: 1 }),
+          newText: Type.String(),
+        }, { additionalProperties: false }), { minItems: 1 })),
+      },
+      { additionalProperties: false },
+    );
+    expect(diagnoseToolArguments('edit_file', editSchema, { path: 'a.ts', edits: [] }).suggestions.join(' '))
+      .toContain('至少需要 1 项');
+    expect(diagnoseToolArguments('edit_file', editSchema, { path: 'a.ts', edits: [{ old_text: 'a', new_text: 'b' }] }).suggestions.join(' '))
+      .toContain('"oldText"');
+  });
 });

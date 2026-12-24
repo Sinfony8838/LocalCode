@@ -1,10 +1,30 @@
+import fs from 'node:fs/promises';
 import path from 'node:path';
-import { childResource, readResourceText, resolveResource, resourceWorkspace, type ResolvedResource } from '../../core/resources.js';
-import { walkWorkspaceFiles } from '../../core/workspace.js';
-import { isWorkspaceAccessError } from '../../core/workspace-context.js';
+import { childResource, containsPath, readResourceText, resolveResource, resourceWorkspace, type ResolvedResource } from '../../core/resources.js';
+import { MAX_FILE_BYTES, normalizeRelative, walkWorkspaceFiles } from '../../core/workspace.js';
+import { isWorkspaceAccessError, pathKey, workspaceBoundary } from '../../core/workspace-context.js';
 import { ToolExecutionError, formatActionableToolError, isAbortError, type ToolResultDetails } from '../tool-recovery/error-taxonomy.js';
 import { compileGlobToRegExp, hasGlobMagic, matchesIncludePattern, normalizeGlobPath, splitGlobPath } from './glob.js';
 import type { WorkspaceToolContext } from '../tools.js';
+
+export interface SearchOptimizationFlags {
+  /**
+   * Reuse a single validated workspaceBoundary per directory search and verify
+   * each candidate with realpath + open/fstat/read instead of redundant
+   * resolveResource + readResourceText boundary traversals. Default: true.
+   */
+  fastBoundaryRead?: boolean;
+  /**
+   * Skip splitting files that cannot contain the literal. Default: true.
+   */
+  fastLineScan?: boolean;
+  /**
+   * Cap retained raw line text to 301 chars per line (lossless for 300-char
+   * display and complete-line observeSource checks) and enforce a global
+   * retained-character budget across matched file groups. Default: true.
+   */
+  boundedRetention?: boolean;
+}
 
 export interface SearchParams {
   query: string;
@@ -46,7 +66,9 @@ const MAX_DISPLAY_LINE_CHARS = 300;
 const MAX_MATCHES_COLLECTED_PER_FILE = 200;
 const MAX_TOTAL_READ_BYTES = 16 * 1024 * 1024;
 const MAX_MATCHED_FILES_RETAINED = 200;
+const MAX_RETAINED_CHARS = 2 * 1024 * 1024;
 const SEARCH_TIME_BUDGET_MS = 5_000;
+const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 /**
  * Lightweight static guard against catastrophic nested quantifiers (ReDoS),
@@ -108,9 +130,68 @@ interface FileMatchGroup {
   totalLines: number;
   /** Retain only matched & context lines instead of the full file body to bound memory. */
   retainedLines: Map<number, string>;
+  retainedChars: number;
   matchIndices: number[];
   totalMatchesInFile: number;
   score: number;
+}
+
+function retainLineForDisplay(rawLine: string, boundedRetention: boolean): string {
+  // Keeping up to MAX_DISPLAY_LINE_CHARS + 1 chars is lossless for both 300-char
+  // display and complete-line observeSource checks (length <= 300).
+  if (boundedRetention && rawLine.length > MAX_DISPLAY_LINE_CHARS) {
+    return rawLine.slice(0, MAX_DISPLAY_LINE_CHARS + 1);
+  }
+  return rawLine;
+}
+
+function isWorseGroup(a: FileMatchGroup, b: FileMatchGroup): boolean {
+  return a.score < b.score || (a.score === b.score && a.display.localeCompare(b.display) > 0);
+}
+
+async function canonicalPrivateRoot(dataDir: string): Promise<string> {
+  const abs = path.resolve(dataDir);
+  try {
+    return await fs.realpath(abs);
+  } catch {
+    return abs;
+  }
+}
+
+// A directory scan never follows a replaced entry. Compare the opened object
+// to the validated file before reading and limit the read to the reserved size.
+async function readCandidate(
+  boundary: Awaited<ReturnType<typeof workspaceBoundary>>,
+  privateRoot: string, relative: string, reserve: (bytes: number) => boolean,
+): Promise<string | undefined> {
+  const expected = path.resolve(boundary.root, normalizeRelative(relative));
+  if (!containsPath(boundary.root, expected) || containsPath(privateRoot, expected)) return;
+  boundary.rejectProtected(expected);
+  const before = await fs.lstat(expected, { bigint: true });
+  if (!before.isFile() || before.nlink !== 1n || before.size > BigInt(MAX_FILE_BYTES)) return;
+  if (pathKey(await fs.realpath(expected)) !== pathKey(expected)) return;
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+  const handle = await fs.open(expected, flags);
+  try {
+    const opened = await handle.stat({ bigint: true });
+    if (!opened.isFile() || opened.nlink !== 1n || opened.dev !== before.dev || !opened.ino ||
+      opened.ino !== before.ino || opened.size !== before.size ||
+      pathKey(await fs.realpath(expected)) !== pathKey(expected)) return;
+    const size = Number(opened.size);
+    // Account for invalid UTF-8, binary data and partial/failed reads too.
+    if (!reserve(size)) return;
+    const bytes = Buffer.alloc(size);
+    for (let offset = 0; offset < size;) {
+      const { bytesRead } = await handle.read(bytes, offset, size - offset, offset);
+      if (!bytesRead) return;
+      offset += bytesRead;
+    }
+    const after = await handle.stat({ bigint: true });
+    if (after.nlink !== 1n || after.size !== opened.size || after.mtimeNs !== opened.mtimeNs || bytes.includes(0)) return;
+    return UTF8_DECODER.decode(bytes);
+  } finally {
+    await handle.close();
+  }
 }
 
 function mergeContextRanges(indices: number[], contextLines: number, totalLines: number): Array<{ start: number; end: number }> {
@@ -179,9 +260,13 @@ export async function executeWorkspaceSearch(
     resolve: ResolveTargetFn;
     maxTotalReadBytes?: number;
     timeBudgetMs?: number;
+    optimizations?: SearchOptimizationFlags;
   },
 ): Promise<SearchExecutionResult> {
   const { toolCallId, signal, ensureActive, resolve } = deps;
+  const optFastBoundaryRead = deps.optimizations?.fastBoundaryRead ?? true;
+  const optFastLineScan = deps.optimizations?.fastLineScan ?? true;
+  const optBoundedRetention = deps.optimizations?.boundedRetention ?? true;
   const maxTotalReadBytes = deps.maxTotalReadBytes ?? MAX_TOTAL_READ_BYTES;
   const timeBudgetMs = deps.timeBudgetMs ?? SEARCH_TIME_BUDGET_MS;
   const rawQuery = String(params.query);
@@ -396,11 +481,64 @@ export async function executeWorkspaceSearch(
   // Content search
   let reachedReadBudget = false;
   let reachedMatchedFilesCap = false;
+  let reachedRetentionCap = false;
   let totalReadBytes = 0;
+  let totalRetainedChars = 0;
   let inspectedCandidates = 0;
   let scannedFiles = 0;
   let skippedFiles = 0;
   const groups: FileMatchGroup[] = [];
+
+  const retainLimit = Math.min(maxResults, MAX_MATCHES_COLLECTED_PER_FILE);
+  const precheck = optFastLineScan && !isRegex && !caseSensitive && /^[\x00-\x7f]+$/.test(rawQuery)
+    ? new RegExp(escapeRegExpLiteral(rawQuery), 'i') : undefined;
+
+  // Reuse a single validated workspaceBoundary for directory scans unless folder
+  // attachments could rewrite displayPath for nested files inside resource.root.
+  const hasFolderAttachments = Boolean(ctx.attachments?.some(a => a.kind === 'folder'));
+  const useFastRead = optFastBoundaryRead && !isSingleFile && (!hasFolderAttachments || Boolean(resource.attachment));
+  const cachedBoundary = useFastRead ? await workspaceBoundary(resourceWorkspace(ctx, resource.root)) : undefined;
+  const privateRoot = isSingleFile ? '' : await canonicalPrivateRoot(ctx.dataDir);
+  const reserve = (bytes: number) => {
+    if (bytes > maxTotalReadBytes - totalReadBytes) {
+      reachedReadBudget = true;
+      return false;
+    }
+    totalReadBytes += bytes;
+    return true;
+  };
+
+  const pushMatchGroup = (nextGroup: FileMatchGroup) => {
+    if (groups.length < MAX_MATCHED_FILES_RETAINED && (!optBoundedRetention || totalRetainedChars + nextGroup.retainedChars <= MAX_RETAINED_CHARS || groups.length === 0)) {
+      groups.push(nextGroup);
+      totalRetainedChars += nextGroup.retainedChars;
+      return;
+    }
+    if (groups.length >= MAX_MATCHED_FILES_RETAINED) reachedMatchedFilesCap = true;
+    else reachedRetentionCap = true;
+
+    // Evict lowest-scoring group(s) deterministically when the new file ranks strictly higher.
+    let worstIdx = 0;
+    for (let i = 1; i < groups.length; i++) {
+      if (isWorseGroup(groups[i], groups[worstIdx])) worstIdx = i;
+    }
+    if (isWorseGroup(groups[worstIdx], nextGroup)) {
+      totalRetainedChars -= groups[worstIdx].retainedChars;
+      groups[worstIdx] = nextGroup;
+      totalRetainedChars += nextGroup.retainedChars;
+      if (optBoundedRetention) {
+        while (groups.length > 1 && totalRetainedChars > MAX_RETAINED_CHARS) {
+          let dropIdx = 0;
+          for (let i = 1; i < groups.length; i++) {
+            if (isWorseGroup(groups[i], groups[dropIdx])) dropIdx = i;
+          }
+          totalRetainedChars -= groups[dropIdx].retainedChars;
+          groups.splice(dropIdx, 1);
+          reachedRetentionCap = true;
+        }
+      }
+    }
+  };
 
   for (const candidate of candidates) {
     ensureActive(signal);
@@ -414,31 +552,27 @@ export async function executeWorkspaceSearch(
       break;
     }
 
-    let fileResource = resource;
-    if (!isSingleFile) {
-      try {
-        fileResource = await resolveResource(ctx, candidate.display);
-      } catch {
-        continue;
-      }
-    }
-
-    let text: string;
+    let text: string | undefined;
     try {
-      text = await readResourceText(ctx, fileResource);
-    } catch (readErr) {
-      if (isSingleFile) {
-        // When user explicitly targeted a single file, surface why it could not be read.
-        throw formatActionableToolError('search', readErr);
+      if (isSingleFile) text = await readResourceText(ctx, resource);
+      else if (cachedBoundary) text = await readCandidate(cachedBoundary, privateRoot, candidate.file, reserve);
+      else {
+        const resolved = await resolveResource(ctx, candidate.display);
+        const boundary = await workspaceBoundary(resourceWorkspace(ctx, resolved.root));
+        text = await readCandidate(boundary, privateRoot, resolved.relative, reserve);
       }
-      skippedFiles++;
-      continue;
+    } catch (error) {
+      if (isSingleFile) throw formatActionableToolError('search', error);
     }
-
-    totalReadBytes += Buffer.byteLength(text, 'utf8');
+    ensureActive(signal);
+    if (reachedReadBudget) break;
+    if (text === undefined) { skippedFiles++; continue; }
     scannedFiles++;
+    // Regex /i and lowercasing disagree on some Unicode characters. Only
+    // apply the negative prefilter to ASCII; keep a single exact line matcher.
+    if (optFastLineScan && !isRegex && (caseSensitive ? !text.includes(rawQuery)
+      : precheck && !/[^\x00-\x7f]/.test(text) && !precheck.test(text))) continue;
     const lines = text.split(/\r?\n/);
-    const retainLimit = Math.min(maxResults, MAX_MATCHES_COLLECTED_PER_FILE);
     const matchIndices: number[] = [];
     let totalMatchesInFile = 0;
     let bestLineBonus = 0;
@@ -462,33 +596,24 @@ export async function executeWorkspaceSearch(
       const score = filePriorityBonus(candidate.display) + bestLineBonus + Math.min(totalMatchesInFile, 10) * 0.5;
       const retainedLines = new Map<number, string>();
       const neededRanges = mergeContextRanges(matchIndices, contextLines, lines.length);
+      let retainedChars = 0;
       for (const range of neededRanges) {
         for (let ln = range.start; ln <= range.end; ln++) {
-          retainedLines.set(ln, lines[ln]);
+          const val = retainLineForDisplay(lines[ln], optBoundedRetention);
+          retainedLines.set(ln, val);
+          retainedChars += val.length;
         }
       }
-      const nextGroup: FileMatchGroup = {
+      pushMatchGroup({
         file: candidate.file,
         display: candidate.display,
         totalLines: lines.length,
         retainedLines,
+        retainedChars,
         matchIndices,
         totalMatchesInFile,
         score,
-      };
-      if (groups.length < MAX_MATCHED_FILES_RETAINED) {
-        groups.push(nextGroup);
-      } else {
-        reachedMatchedFilesCap = true;
-        // Evict lowest-scoring group if the new file ranks strictly higher
-        let worstIdx = 0;
-        for (let i = 1; i < groups.length; i++) {
-          if (groups[i].score < groups[worstIdx].score) worstIdx = i;
-        }
-        if (nextGroup.score > groups[worstIdx].score) {
-          groups[worstIdx] = nextGroup;
-        }
-      }
+      });
     }
   }
 
@@ -545,6 +670,7 @@ export async function executeWorkspaceSearch(
   let matchedFilesShown = 0;
   let totalMatchesFound = groups.reduce((acc, g) => acc + g.totalMatchesInFile, 0);
   let truncatedByQuota = false;
+  let clippedLine = false;
   let currentOffset = 0;
 
   const pushBlock = (blockText: string, lineRecords: Array<{ file: string; number: number; line: string; rendered: string; relOffset: number; complete: boolean }>) => {
@@ -597,6 +723,7 @@ export async function executeWorkspaceSearch(
       for (let lineIdx = range.start; lineIdx <= range.end; lineIdx++) {
         const rawLine = group.retainedLines.get(lineIdx) ?? '';
         const complete = rawLine.length <= MAX_DISPLAY_LINE_CHARS;
+        if (!complete) clippedLine = true;
         const snippet = complete ? rawLine : rawLine.slice(0, MAX_DISPLAY_LINE_CHARS);
         const sep = chosenSet.has(lineIdx) ? ':' : '-';
         const rendered = `${group.display}:${lineIdx + 1}${sep} ${snippet}`;
@@ -622,12 +749,14 @@ export async function executeWorkspaceSearch(
     pushBlock(renderedParts.join('\n'), lineRecords);
   }
 
-  const truncated = truncatedByQuota || timedOut || reachedFileScanCap || reachedReadBudget || reachedMatchedFilesCap;
+  const truncated = clippedLine || truncatedByQuota || timedOut || reachedFileScanCap || reachedReadBudget || reachedMatchedFilesCap || reachedRetentionCap;
   if (globNote) blocks.push(globNote);
   if (truncated) {
     const reasons: string[] = [];
+    if (clippedLine) reasons.push('长行仅显示前 300 个字符，匹配内容可能位于省略部分');
     if (truncatedByQuota) reasons.push(`显示 ${renderedMatches}/${totalMatchesFound} 处匹配（${matchedFilesShown}/${groups.length} 个文件）`);
     if (reachedMatchedFilesCap) reasons.push(`命中文件超过保留上限 ${MAX_MATCHED_FILES_RETAINED}`);
+    if (reachedRetentionCap) reasons.push('命中文本达到内存保留上限');
     if (reachedReadBudget) reasons.push(`达到累计读取上限（${Math.max(1, Math.round(maxTotalReadBytes / (1024 * 1024)))} MiB）`);
     if (reachedFileScanCap) reasons.push(`达到扫描上限 ${MAX_SCAN_FILES} 文件`);
     if (timedOut) reasons.push('达到单次搜索时间预算');

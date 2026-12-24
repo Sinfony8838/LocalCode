@@ -32,6 +32,7 @@ const server = http.createServer(async (req, res) => {
   const delta = isTool ? { role: 'assistant', tool_calls: [{ index: 0, id: 'skill-fixture', type: 'function', function: { name: 'load_skill', arguments: JSON.stringify({ name: 'create-desktop-pet', resource: 'instructions' }) } }] } : { role: 'assistant', content: '已加载桌宠定制 Skill。测试使用本地模拟接口，未生成新图片。' };
   res.writeHead(200, { 'Content-Type': 'text/event-stream' });
   for (const [value, finish] of [[delta, null], [{}, isTool ? 'tool_calls' : 'stop']]) res.write(`data: ${JSON.stringify({ id: 'pet-skill-mock', object: 'chat.completion.chunk', model: 'mock', choices: [{ index: 0, delta: value, finish_reason: finish }] })}\n\n`);
+  res.write('data: {"id":"pet-skill-mock","object":"chat.completion.chunk","model":"mock","choices":[],"usage":{"prompt_tokens":120,"completion_tokens":20}}\n\n');
   res.end('data: [DONE]\n\n');
 });
 server.listen(0, '127.0.0.1'); await once(server, 'listening');

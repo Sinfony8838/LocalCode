@@ -52,7 +52,7 @@ const now = () => new Date().toISOString();
 const makeId = () => crypto.randomUUID();
 const sortSessions = (sessions: SessionView[]) => [...sessions].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 export const sessionTitle = (session: SessionView) => session.title === '新会话' && !session.messages.length ? t('新会话') : session.title;
-const draftSignature = (draft: ComposerDraft) => JSON.stringify({ text: draft.text, attachmentIds: draft.attachments.map(item => item.id), approvalMode: draft.approvalMode, workMode: draft.workMode, goal: draft.goal });
+const draftSignature = (draft: ComposerDraft) => JSON.stringify({ text: draft.text, attachmentIds: draft.attachments.map(item => item.id), approvalMode: draft.approvalMode, workMode: draft.workMode, agentMode: draft.agentMode, goal: draft.goal });
 
 export default function App() {
   useLocale();
@@ -385,7 +385,7 @@ export default function App() {
     const session = activeSession;
     if (!session?.plan || !provider || busy || interactionPending) return;
     void interaction(session.id, async () => {
-      await window.localcode.acceptPlan({ sessionId: session.id, planId: session.plan!.id, providerId: provider.id, modelId: provider.model });
+      await window.localcode.acceptPlan({ sessionId: session.id, planId: session.plan!.id, providerId: provider.id, modelId: provider.model, agentMode: session.projectId ? draft.agentMode : 'off' });
       updateDraft({ workMode: 'execute' }, session.id);
     });
   };
@@ -408,13 +408,15 @@ export default function App() {
       targetId = session.id;
       sendLocks.current.add(targetId);
       setPendingActions(previous => ({ ...previous, [targetId]: true }));
-      await window.localcode.send({ sessionId: session.id, prompt, providerId: provider.id, modelId: provider.model, draftKey: draft.attachmentDraftKey || oldDraftKey, attachmentIds: draft.attachments.map(item => item.id), approvalMode: draft.approvalMode, workMode: draft.workMode, goal: draft.goal });
+      await window.localcode.send({ sessionId: session.id, prompt, providerId: provider.id, modelId: provider.model, draftKey: draft.attachmentDraftKey || oldDraftKey, attachmentIds: draft.attachments.map(item => item.id), approvalMode: draft.approvalMode, workMode: draft.workMode, agentMode: session.projectId ? draft.agentMode : 'off', goal: draft.goal });
       accepted = true;
-      const cleared = { ...draft, text: '', attachments: [], attachmentDraftKey: undefined, originDraft: undefined, goal: undefined };
+      const cleared = { ...draft, agentMode: session.projectId ? draft.agentMode : ('off' as const), text: '', attachments: [], attachmentDraftKey: undefined, originDraft: undefined, goal: undefined };
       setDrafts(previous => {
-        const next = { ...previous, [oldDraftKey]: cleared, [session!.id]: cleared };
+        // An explicit choice belongs to this conversation, never to the next new project chat.
+        const fresh = { ...cleared, agentMode: 'auto' as const };
+        const next = { ...previous, [oldDraftKey]: fresh, [session!.id]: cleared };
         const origin = draft.originDraft;
-        if (origin && previous[origin.key] && draftSignature(previous[origin.key]) === origin.signature) next[origin.key] = cleared;
+        if (origin && previous[origin.key] && draftSignature(previous[origin.key]) === origin.signature) next[origin.key] = fresh;
         return next;
       });
       const revision = eventRevision.current;

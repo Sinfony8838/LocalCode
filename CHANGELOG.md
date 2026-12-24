@@ -2,6 +2,13 @@
 
 All notable changes to LocalCode are recorded here, compiled from the Git history and [docs/RELEASE_REVIEW.md](docs/RELEASE_REVIEW.md). Dates are Asia/Shanghai (UTC+8). Only versions that reached `main` are listed; intermediate candidate versions (for example 0.1.15–0.1.18 on the application-data isolation branch) are described in the release review. See [GitHub Releases](https://github.com/Sinfony8838/LocalCode/releases) for the separately published portable builds.
 
+## 0.2.16 — 2026-12-24
+
+- Added Off, Auto (High) and Ultra to project chats. The parent can launch up to two read-only investigations after reading source, verify cited lines and retain a tool reserve. Existing chats without a saved choice open in Off.
+- Shared request scheduling between the desktop and the evaluation driver. Recovery deducts child tool usage and restores the interrupted mode. Added a [scripted dispatch demo](evals/DISPATCH.zh-CN.md).
+- Reused validated directory boundaries, checked file identity at open, charged binary reads to the scan limit and reported clipped source lines. Added error-specific guidance and repeated-failure detection across argument variations.
+- [Retired 17 public exercises](evals/RETIREMENT.zh-CN.md) and their scorer. Added product regressions for multi-hunk failure, stale writes and undo conflicts. Preserved the original pilot and engineering matrix.
+
 ## 0.2.15 — 2026-12-23
 
 - Added scoped search for files, directories and patterns, symbol outlines, argument diagnostics and recovery hints for repeated failures. Isolated evaluations use bounded, dependency-ranked project maps.

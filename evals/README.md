@@ -6,6 +6,10 @@
 
 [题目与评分校准](tasks/README.md) · [离线结果与演示](../docs/AGENT_INTERVIEW.zh-CN.md) · [SWE-bench 独立对照](public/README.md)
 
+[旧题退役清单](RETIREMENT.zh-CN.md) · [检索对照](RETRIEVAL.zh-CN.md) · [工具恢复对照](RECOVERY.zh-CN.md) · [调度演示](DISPATCH.zh-CN.md)
+
+[公开源码复验](RETRIEVAL-EXTERNAL.zh-CN.md) · [中断续做演示](LEDGER-RESUME.zh-CN.md)
+
 ## 从源码复现
 
 在 Windows PowerShell 中进入 `LocalCode/source`，使用 Node 24.14.0、npm 11.9.0、Python 3.12。已有依赖和最新构建可跳过前两条。`python` 未加入 PATH 时，将 `$env:PYTHON` 指向解释器完整路径，用 `& $env:PYTHON` 调用 Python。应用运行无需安装 Python。

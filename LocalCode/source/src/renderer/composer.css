@@ -5,6 +5,10 @@
 .codex-composer .composer-toolbar { gap: 12px; margin-top: 13px; flex-wrap: wrap; }
 .codex-composer .composer-options { gap: 9px; flex-wrap: wrap; flex: 1 1 auto; }
 .codex-composer .composer-submit { margin-left: auto; }
+.agent-mode-picker { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; padding: 4px 5px 0; color: var(--muted); font-size: var(--text-label); }
+.agent-mode-picker label { display: inline-flex; align-items: center; gap: 6px; }
+.agent-mode-picker select { border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); padding: 3px 5px; }
+.agent-mode-picker select:hover:not(:disabled) { background: var(--hover); cursor: pointer; }
 .codex-composer .composer-add { width: 33px; height: 33px; color: var(--text); }
 .codex-composer .send-button, .codex-composer .stop-button { width: 36px; height: 36px; background: var(--send-accent); color: white; }
 .codex-composer .send-button:hover:not(:disabled), .codex-composer .stop-button:hover:not(:disabled) { background: var(--send-hover); }

@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { Store } from '../src/main/store';
+import { remainingRecoveryTools } from '../src/core/goals';
 import { removeSessionChanges } from '../src/core/run-changes';
 import { removeSessionStorage } from '../src/core/session-storage';
 
@@ -17,6 +18,66 @@ async function setup() {
   return { root, project, store, p, s };
 }
 describe('durable UI index', () => {
+  it('defaults only new project sessions to Auto and keeps explicit choices per session', async () => {
+    const { store, p, s } = await setup();
+    const chat = await store.createSession();
+    const second = await store.createSession(p.id);
+    expect([s.agentMode, chat.agentMode, second.agentMode]).toEqual(['auto', 'off', 'auto']);
+    const start = (id: string, agentMode?: 'off' | 'auto' | 'ultra') =>
+      store.beginRun(id, 'read', 'local', undefined, { agentMode });
+    expect((await start(chat.id, 'ultra')).runs?.at(-1)?.agentMode).toBe('off');
+    const disabled = await start(s.id, 'off');
+    await store.event({ sessionId: s.id, runId: disabled.runId!, type: 'settled', status: 'completed' });
+    expect((await start(s.id)).agentMode).toBe('off');
+    const reopened = new Store(store.dataDir); await reopened.init();
+    expect(reopened.session(s.id).agentMode).toBe('off');
+    expect(reopened.session(second.id).agentMode).toBe('auto');
+  });
+
+  it('opens legacy sessions and interrupted runs with no mode as Off', async () => {
+    const { store, s } = await setup();
+    const first = await store.beginRun(s.id, 'old message', 'local');
+    const oldIndex = JSON.parse(await fs.readFile(store.indexFile, 'utf8'));
+    delete oldIndex.sessions[0].agentMode;
+    delete oldIndex.sessions[0].runs[0].agentMode;
+    delete oldIndex.sessions[0].runs[0].childToolCalls;
+    await fs.writeFile(store.indexFile, JSON.stringify(oldIndex));
+    const reopened = new Store(store.dataDir); await reopened.init();
+    expect(reopened.session(s.id)).toMatchObject({ agentMode: 'off', status: 'interrupted', messages: first.messages });
+    const resumed = await reopened.beginRun(s.id, 'resume', 'local', undefined, {
+      agentMode: 'ultra', recovery: { resumedFrom: first.runId!, verifiedWrites: [], repairedWrites: [] },
+    });
+    expect(resumed.runs?.at(-1)?.agentMode).toBe('off');
+  });
+
+  it('charges each child tool once across out-of-order receipts, restart and a second interruption', async () => {
+    const { store, s } = await setup();
+    const first = await store.beginRun(s.id, 'start', 'local', undefined, { agentMode: 'ultra', toolAllowance: 12 });
+    const base = { sessionId: s.id, runId: first.runId! };
+    for (const toolCallId of ['read1', 'read2', 'read3']) {
+      await store.event({ ...base, type: 'tool_start', name: 'read_file', toolCallId, args: {} });
+      await store.event({ ...base, type: 'tool_result', toolCallId, isError: false, result: 'ok' });
+    }
+    for (const used of [1, 2, 4, 3, 4, -1, 5.5]) await store.event({ ...base, type: 'child_usage', used });
+    const reopened = new Store(store.dataDir); await reopened.init();
+    const interrupted = reopened.session(s.id);
+    expect(interrupted.runs?.[0]).toMatchObject({ agentMode: 'ultra', childToolCalls: 4, status: 'interrupted' });
+    const left = remainingRecoveryTools({ kind: 'ollama' }, interrupted.runs!, interrupted.tools, [base.runId]);
+    expect(left).toBe(5);
+    const next = await reopened.beginRun(s.id, 'continue', 'local', undefined, {
+      agentMode: 'auto', toolAllowance: left, recovery: { resumedFrom: base.runId, verifiedWrites: [], repairedWrites: [] },
+    });
+    expect(next.runs?.at(-1)).toMatchObject({ agentMode: 'ultra', childToolCalls: 0, toolAllowance: 5 });
+    await reopened.event({ ...base, type: 'child_usage', used: 7 });
+    await reopened.event({ ...base, runId: next.runId!, type: 'child_usage', used: 2 });
+    await reopened.event({ ...base, runId: next.runId!, type: 'settled', status: 'interrupted', unexpectedExit: true });
+    await reopened.event({ ...base, runId: next.runId!, type: 'child_usage', used: 3 });
+    const again = new Store(store.dataDir); await again.init();
+    const saved = again.session(s.id);
+    expect(saved.runs?.map(run => run.childToolCalls)).toEqual([4, 2]);
+    expect(remainingRecoveryTools({ kind: 'openai' }, saved.runs!, saved.tools, [base.runId, next.runId!])).toBe(3);
+  });
+
   it('links a second recovery without reactivating its goal or undoing a manual stop', async()=>{
     const {store,s}=await setup();
     await store.replaceGoal(s.id,{id:'goal',objective:'finish',status:'active',budgetMs:1000,activeMs:220,updatedAt:'now'});

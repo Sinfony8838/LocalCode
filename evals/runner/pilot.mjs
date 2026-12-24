@@ -111,7 +111,7 @@ for (const [task,policy] of matrix) {
   const {prompt} = await prepareTask(task,projectPath);
   const send = live ? deepseekRequest : await (await import('./replay.mjs')).replay(task);
   console.log('Start',slot);
-  const report = await drive({trialDir,projectPath,policy,prompt,send});
+  const report = await drive({trialDir,projectPath,policy,prompt,send,offline:!live});
   let grade,patchSha256;
   try {
     const patch = await collectPatch(task,projectPath);

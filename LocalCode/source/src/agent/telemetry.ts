@@ -11,7 +11,7 @@ const tools = new Set(('list_files read_file read_outline search edit_file write
 const types = new Set(('run_start tool_start tool_end tool_rejected delegation_request delegation_decision delegation_start delegation_end ' +
   'run_settled request_retry explore_request_retry request_start explore_request_start request_error explore_request_error ' +
   'compaction_start compaction_end model_usage tool_limit first_response explore_first_response first_text first_thinking ' +
-  'capabilities invalid_limit').split(' '));
+  'capabilities invalid_limit delegation_proposal usage_missing').split(' '));
 const counters = new Set(('elapsedMs attempt delayMs remainingTools evidenceCount citationCount verifiedCount parentToolCalls ' +
   'childToolCalls toolCalls invalidCalls contextWindow maxTokens summaryRequests summaryCompactionRequests firstTextMs ' +
   'firstThinkingMs toolLimit matchCount scannedFiles repeatCount').split(' '));
@@ -21,6 +21,7 @@ const enums = new Map([
   ['type', types], ['code', codes], ['status', new Set(['completed', 'interrupted', 'failed', 'fallback', 'cancelled'])],
   ['stage', new Set(['run','tool','model','delegation','context'])], ['policy', policies], ['delegationPolicy', policies],
   ['reason', reasons], ['toolName', tools], ['actor', actors],
+  ['source', new Set(['model', 'system'])], ['agentMode', new Set(['off', 'auto', 'ultra'])],
   ['stopReason', new Set(['stop','length','toolUse','error','aborted'])],
 ]);
 const integer = (x: unknown): x is number => typeof x === 'number' && Number.isSafeInteger(x) && x >= 0;

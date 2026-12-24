@@ -10,7 +10,7 @@ import { selectProviderModel } from '../src/shared/providers';
 
 // Execute the actual main-process functions with inert Electron/disk adapters.
 // Deferred persistence exposes races that normal, fast disk writes conceal.
-const mainSource=fs.readFileSync(path.resolve('src/main/main.ts'),'utf8').replaceAll('\r\n','\n').replace(/\n}\ntry \{ initializeApplication\(\); }/, '\n(globalThis as any).testMain={invoke,runs,starting,sessionGrants,userRevisions,continuations,scheduleContinuation};\n}\ntry { initializeApplication(); }');
+const mainSource=fs.readFileSync(path.resolve('src/main/main.ts'),'utf8').replaceAll('\r\n','\n').replace(/\n}\ntry \{ initializeApplication\(\); }/, '\n(globalThis as any).testMain={schemas,invoke,runs,starting,sessionGrants,userRevisions,continuations,scheduleContinuation};\n}\ntry { initializeApplication(); }');
 const compiled = transformSync(mainSource,{loader:'ts',format:'cjs',target:'es2022'}).code;
 const deferred = () => { let resolve!: () => void; const promise = new Promise<void>(done=>{resolve=done;}); return {promise,resolve}; };
 function harness() {
@@ -43,6 +43,20 @@ function harness() {
 import * as zod from 'zod';
 afterEach(()=>{vi.clearAllTimers();vi.useRealTimers();});
 describe('main-process goal admission races',()=>{
+  it('accepts exactly three scheduling modes on send and disallows overriding interrupted runs', () => {
+    const { schemas } = harness();
+    const base = { sessionId: crypto.randomUUID(), providerId: 'cloud' };
+    for (const agentMode of [undefined, 'off', 'auto', 'ultra']) {
+      expect(schemas.send.safeParse({ ...base, prompt: 'check', agentMode }).success).toBe(true);
+      expect(schemas.acceptPlan.safeParse({ ...base, planId: 'plan', agentMode }).success).toBe(true);
+    }
+    for (const agentMode of ['high', 'native', 'gated', true, null]) {
+      expect(schemas.send.safeParse({ ...base, prompt: 'check', agentMode }).success).toBe(false);
+    }
+    const interrupted = { ...base, runId: crypto.randomUUID() };
+    expect(schemas.resumeInterrupted.safeParse(interrupted).success).toBe(true);
+    expect(schemas.resumeInterrupted.safeParse({ ...interrupted, agentMode: 'ultra' }).success).toBe(false);
+  });
   it('reserves a single slot across both resume buttons and rejects stale and exhausted attempts', async()=>{
     const h = harness(), gate = deferred(), s = h.state.session;
     Object.assign(s,{projectId:'project',status:'interrupted',runId:'interrupted',runs:[{runId:'interrupted',status:'interrupted',recoverable:true,recoveryVersion:1}]});

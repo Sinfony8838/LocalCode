@@ -42,6 +42,13 @@ test('exhausted credit stops requests before the network', async t => {
   assert.equal(attempts,0);
 });
 
+test('reject conflicting strategy labels before opening a gateway or starting a worker', async () => {
+  for (const [policy, agentMode] of [['solo', 'auto'], ['solo', 'ultra'], ['native', 'auto'], ['native', 'off']]) {
+    await assert.rejects(drive({policy, agentMode, offline:true}), /Incompatible policy/);
+  }
+  await assert.rejects(drive({policy:'gated', agentMode:'high', offline:true}), /Invalid agent mode/);
+});
+
 function chunk(delta, reason) {
   return 'data: ' + JSON.stringify({id:'offline',object:'chat.completion.chunk',created:1,model:MODEL,
     choices:[{index:0,delta,finish_reason:reason}], ...(reason ? {usage:{prompt_tokens:500,completion_tokens:15}} : {})}) + '\n\n';
@@ -53,7 +60,7 @@ test('real worker, deterministic tool replay and isolated budget broker in all t
     await fs.mkdir(root);
     await fs.writeFile(path.join(root,'index.js'),'const x = 1;');
     const seen = [];
-    const report = await drive({trialDir:dir, projectPath:root, policy, prompt:'修改 x 为 2。',timeout:60000,
+    const report = await drive({trialDir:dir, projectPath:root, policy, prompt:'修改 x 为 2。',timeout:60000,offline:true,
       send: async body => {
         const data = JSON.parse(body);
         assert.ok(!body.includes(path.basename(dir)));
@@ -70,6 +77,11 @@ test('real worker, deterministic tool replay and isolated budget broker in all t
         return new Response(sse+'data: [DONE]\n\n',{headers:{'content-type':'text/event-stream'}});
       }});
     assert.equal(report.status,'completed',JSON.stringify(report));
+    assert.equal(report.scheduling.serial,true);
+    assert.equal(report.scheduling.gapMs,0);
+    assert.equal(report.scheduling.grants,2);
+    assert.equal(report.scheduling.peakInFlight,1);
+    assert.equal(report.scheduling.overlapMs,0);
     assert.equal(report.input,1000);
     assert.equal(report.tools,2);
     assert.equal(await fs.readFile(path.join(root,'index.js'),'utf8'),'const x = 2;');

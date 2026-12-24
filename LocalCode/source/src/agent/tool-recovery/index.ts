@@ -18,6 +18,8 @@ export {
 } from './argument-diagnostics.js';
 export {
   ToolLoopGuard,
+  computeFailureSignature,
+  computeFailureSignatureCandidates,
   type LoopGuardOptions,
   type LoopGuardStats,
 } from './loop-detector.js';

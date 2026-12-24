@@ -155,6 +155,13 @@ function extractTextFromResult(result: unknown): string {
   return (value.content ?? []).filter(item => item.type === 'text').map(item => item.text ?? '').join('\n');
 }
 
+function sanitizeHostPaths(message: string): string {
+  // Redact Windows drive paths (e.g. C:\Users\foo\bar.ts) and UNC/root paths from raw OS errors.
+  return message
+    .replace(/[A-Za-z]:\\(?:[^\s"'`,;:|*?<>)]+\\)*[^\s"'`,;:|*?<>)]*/g, '[路径已隐藏]')
+    .replace(/\\\\[^\s"'`,;:|*?<>)]+(?:\\[^\s"'`,;:|*?<>)]+)*/g, '[路径已隐藏]');
+}
+
 /**
  * Convert raw OS/filesystem errors into path-sanitized, actionable tool errors
  * while strictly preserving WorkspaceAccessError, AbortError, and existing
@@ -170,16 +177,16 @@ export function formatActionableToolError(toolName: string, error: unknown): Err
 
   if (errno === 'ENOENT') {
     const hintByTool: Record<string, string> = {
-      search: '目标路径不存在，未执行搜索。请核对相对路径拼写，先用 list_files 确认目录结构，或省略 path 在项目根目录搜索。',
-      read_file: '目标文件不存在，未读取。请先用 list_files 或 search（mode: "path"）确认准确的文件路径。',
-      read_outline: '目标文件不存在，无法提取大纲。请先用 list_files 或 search（mode: "path"）确认文件路径。',
-      list_files: '目标目录不存在，无法列出内容。请先对父目录或项目根目录调用 list_files。',
-      edit_file: '目标文件不存在，无法编辑。如需新建文件请改用 write_file，或先用 list_files 核对路径。',
-      explore_codebase: '探索范围目录不存在。请先用 list_files 确认目录路径，或省略 scopePath。',
+      search: '目标路径不存在，未执行搜索，也未自动扩大范围。可选方式：核对相对路径拼写、用 list_files 确认目录结构，或自行决定是否省略 path 在根目录搜索。',
+      read_file: '目标文件不存在，未读取。可选方式：用 list_files 或 search（mode: "path"）确认准确文件路径。',
+      read_outline: '目标文件不存在，无法提取大纲。可选方式：用 list_files 或 search（mode: "path"）确认文件路径。',
+      list_files: '目标目录不存在，无法列出内容。可选方式：检查路径拼写，或对父目录调用 list_files。',
+      edit_file: '目标文件不存在，无法编辑。可选方式：核对路径、用 list_files 确认，或若确需新建文件使用 write_file。',
+      explore_codebase: '探索范围目录不存在。可选方式：用 list_files 确认目录路径，或自行决定是否调整 scopePath。',
     };
     return new ToolExecutionError(
       'not_found',
-      hintByTool[toolName] ?? '目标路径不存在，未执行。请先用 list_files 确认有效路径。',
+      hintByTool[toolName] ?? '目标路径不存在，未执行，也未自动扩大范围。可选方式：用 list_files 确认有效路径。',
       { cause: err },
     );
   }
@@ -189,36 +196,36 @@ export function formatActionableToolError(toolName: string, error: unknown): Err
     if (toolName === 'read_file') {
       return new ToolExecutionError(
         'path_type',
-        '目标路径是目录，不是文件，无法直接读取。请改用 list_files 查看该目录内容，再对具体文件调用 read_file。',
+        '目标路径是目录，不是文件，无法直接读取。可选方式：用 list_files 查看该目录内容，再按需读取具体文件。',
         { cause: err },
       );
     }
     if (toolName === 'read_outline') {
       return new ToolExecutionError(
         'path_type',
-        '目标路径是目录，不是文件，无法提取符号大纲。请改用 list_files 查看目录内容，再对具体源码文件调用 read_outline。',
+        '目标路径是目录，不是文件，无法提取符号大纲。可选方式：用 list_files 查看目录内容，再对具体源码文件提取大纲。',
         { cause: err },
       );
     }
     if (toolName === 'list_files') {
       return new ToolExecutionError(
         'path_type',
-        '目标路径是文件，不是目录，无法列出子项。请改用 read_file 或 read_outline 查看该文件，或对其父目录调用 list_files。',
+        '目标路径是文件，不是目录，无法列出子项。可选方式：用 read_file 或 read_outline 查看该文件，或对其父目录调用 list_files。',
         { cause: err },
       );
     }
     if (toolName === 'explore_codebase') {
       return new ToolExecutionError(
         'path_type',
-        '探索范围 scopePath 必须是目录，不是文件。请改传该文件所在的父目录或省略 scopePath。',
+        '探索范围 scopePath 需要是目录，当前目标是文件。可选方式：传其所在父目录或调整 scopePath。',
         { cause: err },
       );
     }
     return new ToolExecutionError(
       'path_type',
       isDirExpected
-        ? '目标路径不是目录。请提供有效目录路径，或改用针对文件的工具（read_file / read_outline）。'
-        : '目标路径是目录，不是文件。请提供具体文件路径，或改用 list_files 查看目录。',
+        ? '目标路径不是目录。可选方式：提供目录路径，或对文件使用 read_file / read_outline。'
+        : '目标路径是目录，不是文件。可选方式：提供具体文件路径，或使用 list_files 查看目录。',
       { cause: err },
     );
   }
@@ -226,9 +233,32 @@ export function formatActionableToolError(toolName: string, error: unknown): Err
   if (errno === 'EACCES' || errno === 'EPERM') {
     return new ToolExecutionError(
       'permission_denied',
-      '访问目标路径时权限不足（被系统拒绝），未执行。请检查路径权限或改查其他可读位置。',
+      '访问目标路径时权限不足（被系统拒绝），未执行。未自动重试，也未扩大范围或绕过权限限制。',
       { retryable: false, cause: err },
     );
+  }
+
+  if (errno === 'ENAMETOOLONG' || errno === 'EINVAL') {
+    return new ToolExecutionError(
+      'invalid_arguments',
+      '目标路径或参数格式无效（超出长度或含非法字符），未执行。请核对参数后重试。',
+      { cause: err },
+    );
+  }
+
+  if (errno === 'EBUSY' || errno === 'EAGAIN') {
+    return new ToolExecutionError(
+      'tool_error',
+      '目标文件暂时被其他进程占用或资源繁忙，未完成操作。确认未被占用后可再决定是否重试。',
+      { retryable: true, cause: err },
+    );
+  }
+
+  if (errno) {
+    const cleaned = sanitizeHostPaths(msg);
+    if (cleaned !== msg) {
+      return new ToolExecutionError(classifyErrorMessage(msg), cleaned, { cause: err });
+    }
   }
 
   return err;

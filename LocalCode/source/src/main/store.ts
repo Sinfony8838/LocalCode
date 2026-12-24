@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
-import type { AgentEvent, AppSettings, Project, ProviderConfig, SessionView, Theme, SidebarPreferences, AttachmentInfo, ApprovalMode, WorkMode, GoalState } from '../shared/contracts';
+import type { AgentEvent, AgentMode, AppSettings, Project, ProviderConfig, SessionView, Theme, SidebarPreferences, AttachmentInfo, ApprovalMode, WorkMode, GoalState } from '../shared/contracts';
 import { localOllamaUrl, MANAGED_OLLAMA_URL } from '../shared/providers';
 import { reduceAgentEvent } from '../shared/session-events';
 import { DEFAULT_FONT_SIZE, MIN_FONT_SIZE, MAX_FONT_SIZE, DEFAULT_SIDEBAR } from '../shared/contracts';
@@ -12,6 +12,10 @@ import { beginRunChanges, discardRunChanges, finishRunChanges, recoverRunChanges
 
 interface Index { version: 1; projects: Project[]; sessions: SessionView[]; settings: AppSettings; keys: Record<string, string> }
 const local: ProviderConfig = { id: 'local', name: 'Ollama 本地模型', kind: 'ollama', baseUrl: 'http://127.0.0.1:11434/v1', model: 'localcode-agent:latest', contextWindow: 8192, maxTokens: 1024, hasKey: false };
+// Legacy sessions and runs require an explicit opt-in. Projectless chats never dispatch.
+function projectAgentMode(projectId: string | null, mode?: AgentMode): AgentMode {
+  return projectId && (mode === 'auto' || mode === 'ultra') ? mode : 'off';
+}
 export class Store {
   private state!: Index;
   private writes = Promise.resolve();
@@ -41,6 +45,7 @@ export class Store {
     this.state.settings.sidebar = { ...DEFAULT_SIDEBAR, ...this.state.settings.sidebar, collapsedProjects: this.state.settings.sidebar?.collapsedProjects || [] };
     for (const session of this.state.sessions) {
       session.projectId ??= null;
+      session.agentMode = projectAgentMode(session.projectId, session.agentMode);
       session.approvalMode ??= 'ask'; session.workMode ??= 'execute';
       if (session.goal?.status === 'active') { session.goal.status = 'paused'; session.goal.reason = '应用重启，目标已暂停。'; }
       delete session.question;
@@ -115,7 +120,7 @@ export class Store {
   async createSession(projectId: string | null = null) {
     if (projectId !== null) this.project(projectId);
     const now = new Date().toISOString();
-    const session: SessionView = { id: randomUUID(), projectId, title: '新会话', createdAt: now, updatedAt: now, providerId: 'local', status: 'idle', approvalMode: 'ask', workMode: 'execute', messages: [], tools: [] };
+    const session: SessionView = { id: randomUUID(), projectId, title: '新会话', createdAt: now, updatedAt: now, providerId: 'local', status: 'idle', agentMode: projectId ? 'auto' : 'off', approvalMode: 'ask', workMode: 'execute', messages: [], tools: [] };
     this.state.sessions.unshift(session); await this.persist(); return structuredClone(session);
   }
   async moveSession(sessionId: string, projectId: string) {
@@ -166,7 +171,7 @@ export class Store {
   }
   async beginRun(sessionId: string, prompt: string, providerId: string, modelId?: string, options: {
     recovery?: { resumedFrom: string; verifiedWrites: string[]; repairedWrites: string[] }; toolAllowance?: number;
-    attachments?: AttachmentInfo[]; approvalMode?: ApprovalMode; workMode?: WorkMode; automatic?: boolean;
+    attachments?: AttachmentInfo[]; approvalMode?: ApprovalMode; workMode?: WorkMode; agentMode?: AgentMode; automatic?: boolean;
   } = {}) {
     const s = this.session(sessionId); this.provider(providerId);
     const workspace = this.sessionWorkspace(sessionId);
@@ -183,12 +188,17 @@ export class Store {
     delete s.progress;
     delete s.question;
     s.approvalMode = options.approvalMode ?? s.approvalMode ?? 'ask';
+    // Resume the exact interrupted run, even if a different draft choice was supplied.
+    const requested = options.recovery
+      ? s.runs?.find(run => run.runId === options.recovery!.resumedFrom)?.agentMode
+      : options.agentMode ?? s.agentMode;
+    s.agentMode = projectAgentMode(s.projectId, requested);
     s.workMode = options.workMode ?? s.workMode ?? 'execute';
     s.modelId = modelId;
     s.updatedAt = new Date().toISOString();
     if (s.title === '新会话') s.title = (prompt.trim() || options.attachments?.[0]?.name || '附件任务').replace(/\s+/g, ' ').slice(0, 36);
     s.messages.push({ id: randomUUID(), role: 'user', text: prompt, createdAt: s.updatedAt, runId: s.runId, ...(options.attachments?.length ? { attachments: options.attachments } : {}), ...(options.automatic ? { automatic: true } : {}) });
-    const run = { recoveryVersion: 1 as const, ...options.recovery, ...(options.toolAllowance ? {toolAllowance:options.toolAllowance} : {}),
+    const run = { agentMode: s.agentMode, childToolCalls: 0, recoveryVersion: 1 as const, ...options.recovery, ...(options.toolAllowance ? {toolAllowance:options.toolAllowance} : {}),
       runId: s.runId, startedAt: s.updatedAt, status: 'running' as const, changes: [], changeScope: 'workspace_snapshot' as const };
     (s.runs ??= []).push(run);
     try { if (s.projectId) await beginRunChanges(workspace, sessionId, s.runId); }

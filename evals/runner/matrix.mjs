@@ -95,7 +95,7 @@ export async function offline() {
     const task = await suite(id);
     const prompt = await task.prepare(projectPath);
     const send = await controls(task,projectPath,round);
-    const report = await drive({trialDir,projectPath,policy,prompt,send});
+    const report = await drive({trialDir,projectPath,policy,prompt,send,offline:true});
     const {grade,...artifact} = await capture(task,projectPath,trialDir);
     const result = {...cell,...finalize(report,grade), source:manifest.source, worker,...artifact};
     await save(path.join(trialDir,'result.json'),result);

@@ -2,7 +2,9 @@
 
 # LocalCode
 
-**Source 0.2.15** adds file-aware search, error recovery hints, repeated failure detection and scoped read-only investigations. The [engineering evaluation guide](evals/ENGINEERING.zh-CN.md) covers 12 new tasks, three policies, redacted events and independent patch replay. The first live pilot saw zero delegation requests in four eligible trials. It provides no evidence of a winning policy. [Demo and evidence](docs/AGENT_INTERVIEW.zh-CN.md) · [Changelog](CHANGELOG.md) · [Usage guide](LocalCode/source/docs/AGENT_MODES.md) · [Implementation provenance](LocalCode/source/THIRD_PARTY_NOTICES.md)
+**Source 0.2.16** adds a per-conversation Agent mode. New project chats start in Auto (High). Pick Off for one agent or Ultra for deeper checks. Read-only investigations can add model requests. Older chats without a saved mode open in Off. [Usage guide](LocalCode/source/docs/AGENT_MODES.md) · [Changelog](CHANGELOG.md) · [Implementation provenance](LocalCode/source/THIRD_PARTY_NOTICES.md)
+
+The [scripted demo](evals/DISPATCH.zh-CN.md) checks system-initiated dispatch, concurrent requests, source citations and patch grading. The [12-task matrix](evals/ENGINEERING.zh-CN.md) preserves the original controls. The first live pilot saw zero delegation requests in four eligible attempts. A benefit from dynamic delegation remains unverified. [Evidence and trade-offs](docs/AGENT_INTERVIEW.zh-CN.md)
 
 **English** | [简体中文](README.zh-CN.md)
 

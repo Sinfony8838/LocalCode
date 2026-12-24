@@ -2,6 +2,7 @@ import type { WorkspaceContext } from '../core/workspace-context';
 import type { ArtifactInfo, ArtifactAction, ArtifactInputKind } from './artifacts';
 export type RunStatus = 'idle' | 'running' | 'awaiting_approval' | 'awaiting_input' | 'completed' | 'failed' | 'interrupted';
 export type ApprovalMode = 'ask' | 'auto' | 'full';
+export type AgentMode = 'off' | 'auto' | 'ultra';
 export type WorkMode = 'execute' | 'plan';
 export type ThinkingLevel = 'off' | 'low' | 'medium' | 'high';
 export interface AttachmentInfo { id: string; name: string; kind: 'image' | 'text' | 'folder'; size: number; mimeType?: string; previewUrl?: string }
@@ -12,7 +13,7 @@ export interface QuestionRecord { id: string; runId: string; sessionId: string; 
 export interface PlanRecord { id: string; runId: string; text: string; status: 'proposed' | 'accepted' }
 export type GoalStatus = 'active' | 'paused' | 'blocked' | 'budget_limited' | 'usage_limited' | 'complete';
 export interface GoalState { id: string; objective: string; status: GoalStatus; budgetMs: number; activeMs: number; reason?: string; updatedAt: string }
-export interface SendInput { sessionId: string; prompt: string; providerId: string; modelId?: string; draftKey?: string; attachmentIds?: string[]; approvalMode?: ApprovalMode; workMode?: WorkMode; goal?: { objective: string; budgetMs: number } }
+export interface SendInput { sessionId: string; prompt: string; providerId: string; modelId?: string; draftKey?: string; attachmentIds?: string[]; approvalMode?: ApprovalMode; workMode?: WorkMode; agentMode?: AgentMode; goal?: { objective: string; budgetMs: number } }
 import type { AppLocale } from './i18n';
 export type Theme = 'light' | 'dark';
 export const DEFAULT_FONT_SIZE = 14;
@@ -26,13 +27,14 @@ export interface RunProgress { phase: 'waiting' | 'thinking' | 'output' | 'tool'
 export interface ChatMessage { id: string; role: 'user' | 'assistant'; text: string; createdAt: string; runId?: string; partial?: boolean; parts?: MessagePart[]; attachments?: AttachmentInfo[]; automatic?: boolean }
 export interface RunFileChange { path: string; kind: 'created' | 'modified' | 'deleted'; additions: number | null; deletions: number | null; source: 'file_tool' | 'workspace'; conflict?: boolean }
 export interface RunSummary {
+  agentMode?: AgentMode; childToolCalls?: number;
   recoverable?: boolean; resumedFrom?: string; verifiedWrites?: string[]; repairedWrites?: string[]; recoveryVersion?: 1; toolAllowance?: number;
   runId: string; startedAt: string; endedAt?: string; durationMs?: number; status: 'running' | 'completed' | 'failed' | 'interrupted';
   finalMessageId?: string; changes: RunFileChange[]; changeScope: 'workspace_snapshot' | 'file_tools'; coverageNote?: string; changesError?: string;
 }
 export interface ToolRecord { id: string; runId: string; name: string; args: unknown; result?: string; isError?: boolean; status: 'running' | 'completed' | 'failed'; createdAt: string }
 export interface Approval { id: string; runId: string; sessionId: string; command: string; cwd: string; kind?: 'command' | 'read' | 'write'; resource?: string; preview?: string; permissionKey?: string; toolCallId?: string; reason?: string }
-export interface SessionView { id: string; projectId: string | null; title: string; createdAt: string; updatedAt: string; archivedAt?: string; providerId: string; modelId?: string; piFile?: string; status: RunStatus; runId?: string; runs?: RunSummary[]; messages: ChatMessage[]; tools: ToolRecord[]; approval?: Approval; error?: string; progress?: RunProgress; approvalMode?: ApprovalMode; workMode?: WorkMode; question?: QuestionRecord; plan?: PlanRecord; goal?: GoalState }
+export interface SessionView { id: string; projectId: string | null; title: string; createdAt: string; updatedAt: string; archivedAt?: string; providerId: string; modelId?: string; piFile?: string; status: RunStatus; runId?: string; runs?: RunSummary[]; messages: ChatMessage[]; tools: ToolRecord[]; approval?: Approval; error?: string; progress?: RunProgress; approvalMode?: ApprovalMode; workMode?: WorkMode; agentMode?: AgentMode; question?: QuestionRecord; plan?: PlanRecord; goal?: GoalState }
 export interface ModelConfig { id: string; contextWindow: number; maxTokens: number; enabled: boolean; supportsImages?: boolean; thinkingLevel?: ThinkingLevel }
 export interface ProviderConfig { id: string; name: string; kind: 'ollama' | 'openai' | 'anthropic' | 'responses'; baseUrl: string; model: string; contextWindow: number; maxTokens: number; hasKey: boolean; enabled?: boolean; models?: ModelConfig[]; supportsImages?: boolean; ollamaMode?: 'managed' | 'existing'; thinkingLevel?: ThinkingLevel; maxToolCalls?: number }
 export interface ProviderSecret extends ProviderConfig { apiKey: string }
@@ -53,6 +55,7 @@ export type AgentEvent = { runId: string; sessionId: string; recordedAt?: string
  | { type: 'part_end'; messageId: string; index: number; at: string; interrupted?: boolean; text?: string }
  | { type: 'progress'; progress: RunProgress }
  | { type: 'message_end'; messageId: string; text: string }
+ | { type: 'child_usage'; used: number }
  | { type: 'tool_start'; toolCallId: string; name: string; args: unknown }
  | { type: 'tool_result'; toolCallId: string; result: string; isError: boolean }
  | { type: 'approval'; approval: Approval }
@@ -67,9 +70,9 @@ export type AgentEvent = { runId: string; sessionId: string; recordedAt?: string
  | { type: 'settled'; unexpectedExit?: boolean; status: 'completed' | 'failed' | 'interrupted'; error?: string; summary?: RunSummary }
  | { type: 'notice'; message: string }
 );
-export interface RunRequest extends WorkspaceContext { recoveryRuns?: string[]; type: 'run'; delegationPolicy?: 'solo' | 'native' | 'gated'; evaluation?: boolean; runId: string; sessionId: string; projectPath: string; dataDir: string; piFile?: string; provider: ProviderSecret; prompt: string; approvalMode?: ApprovalMode; workMode?: WorkMode; grants?: string[]; attachments?: AttachmentResource[]; newAttachmentIds?: string[]; goal?: { id: string; objective: string }; automatic?: boolean; locale?: AppLocale; thinkingLevel?: ThinkingLevel; maxToolCalls?: number; loadProjectInstructions?: boolean }
+export interface RunRequest extends WorkspaceContext { recoveryRuns?: string[]; type: 'run'; delegationPolicy?: 'solo' | 'native' | 'gated'; evaluation?: boolean; runId: string; sessionId: string; projectPath: string; dataDir: string; piFile?: string; provider: ProviderSecret; prompt: string; approvalMode?: ApprovalMode; workMode?: WorkMode; agentMode?: AgentMode; grants?: string[]; attachments?: AttachmentResource[]; newAttachmentIds?: string[]; goal?: { id: string; objective: string }; automatic?: boolean; locale?: AppLocale; thinkingLevel?: ThinkingLevel; maxToolCalls?: number; loadProjectInstructions?: boolean }
 export type WorkerCommand = RunRequest | { type: 'approve'; runId: string; approvalId: string; allow: boolean; scope?: 'once' | 'session' } | { type: 'answer'; runId: string; questionId: string; answers: string[][] | null } | { type: 'abort'; runId: string } | { type: 'shutdown' };
-export type TransportMessage = { runId: string; sessionId: string; requestId: string } & ({ type: 'request_acquire' } | { type: 'request_release'; cooldownUntil?: number } | { type: 'request_cancel' });
+export type TransportMessage = { runId: string; sessionId: string; requestId: string } & ({ type: 'request_acquire'; child?: boolean } | { type: 'request_release'; cooldownUntil?: number } | { type: 'request_cancel' });
 export type TransportGrant = { type: 'request_grant'; runId: string; requestId: string };
 export type AppEvent = AgentEvent | { type: 'state_changed' };
 export interface LocalCodeApi {
@@ -91,7 +94,7 @@ export interface LocalCodeApi {
  pickAttachments(input: {draftKey: string; folders?: boolean}): Promise<AttachmentInfo[]>;
  importAttachments(input: {draftKey: string; files: {name: string; data: string}[]}): Promise<AttachmentInfo[]>;
  answerQuestion(input: {sessionId: string; runId: string; questionId: string; answers: string[][] | null}): Promise<void>;
- acceptPlan(input: {sessionId: string; planId: string; providerId: string; modelId?: string}): Promise<{runId: string}>;
+ acceptPlan(input: {sessionId: string; planId: string; providerId: string; modelId?: string; agentMode?: AgentMode}): Promise<{runId: string}>;
  resumeInterrupted(input: {sessionId: string; runId: string; providerId: string; modelId?: string}): Promise<{runId: string}>;
  controlGoal(input: {sessionId: string; goalId: string; action: 'pause' | 'resume' | 'clear' | 'budget'; budgetMs?: number; providerId?: string; modelId?: string}): Promise<void>;
  listFiles(input: {projectId: string; directory?: string}): Promise<FileEntry[]>;

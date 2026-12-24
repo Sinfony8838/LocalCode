@@ -5,7 +5,7 @@ import path from 'node:path';
 import { z } from 'zod';
 import { Store } from './store';
 import { prepareStartupStorage, STARTUP_STORAGE_ERROR, LOG_STORAGE_ERROR } from './startup-storage';
-import { RequestScheduler } from './request-scheduler';
+import { RequestScheduler, parallelChildren } from './request-scheduler';
 import { AttachmentStore } from './attachments';
 import { GoalClock, canContinueGoal, continuationPrompt, DEFAULT_GOAL_BUDGET_MS, WORK_TOOLS, remainingRecoveryTools } from '../core/goals';
 import { removeSessionChanges } from '../core/run-changes';
@@ -247,9 +247,10 @@ async function startRun(arg: SendInput, automatic?: {goalId: string; revision: n
       }
     }
     const publicAttachments = fresh.map(({storagePath: _privatePath, ...metadata}) => metadata);
-    const session = await store.beginRun(arg.sessionId, prompt, arg.providerId, provider.model, { recovery, toolAllowance, attachments: publicAttachments, approvalMode: arg.approvalMode, workMode: mode, automatic: !!automatic });
+    const session = await store.beginRun(arg.sessionId, prompt, arg.providerId, provider.model, { recovery, toolAllowance, agentMode: arg.agentMode, attachments: publicAttachments, approvalMode: arg.approvalMode, workMode: mode, automatic: !!automatic });
     begun = session; check();
-    const child = createWorker(session.id, provider.kind !== 'ollama' ? secret.apiKey : undefined);
+    const child = createWorker(session.id, provider.kind !== 'ollama' ? secret.apiKey : undefined,
+      !!session.projectId && parallelChildren(session.agentMode, provider.kind));
     const goal = session.goal?.status === 'active' && provider.kind !== 'ollama' ? session.goal : undefined;
     active = { runId: session.runId!, sessionId: session.id, apiKey: provider.kind !== 'ollama' ? secret.apiKey : undefined, child,
       requestGroup: new URL(provider.baseUrl).origin + ':' + createHash('sha256').update(secret.apiKey).digest('hex'), goalId: goal?.id,
@@ -263,7 +264,7 @@ async function startRun(arg: SendInput, automatic?: {goalId: string; revision: n
     }
     check();
     post(active, { type: 'run', runId: session.runId!, sessionId: session.id, ...store.sessionWorkspace(session.id),
-      piFile: session.piFile, provider: secret, prompt, locale, approvalMode: resumeFrom ? 'ask' : session.approvalMode, workMode: mode,
+      piFile: session.piFile, provider: secret, prompt, locale, approvalMode: resumeFrom ? 'ask' : session.approvalMode, workMode: mode, agentMode: session.agentMode,
       grants: resumeFrom ? [] : [...(sessionGrants.get(session.id) ?? [])], recoveryRuns: resumeFrom ? recoveryRuns : undefined,
       maxToolCalls: resumeFrom ? toolAllowance : undefined,
       attachments: resources, newAttachmentIds: fresh.map(item => item.id), goal: goal ? {id: goal.id, objective: goal.objective} : undefined, automatic: !!automatic });
@@ -323,7 +324,7 @@ async function processEvent(raw: AgentEvent) {
   // Each worker owns exactly one run, including its commands and credentials.
   if (event.type === 'settled') { active.child.kill(); emit({type:'state_changed'}); scheduleContinuation(active, event.status); }
 }
-function createWorker(sessionId: string, apiKey?: string) {
+function createWorker(sessionId: string, apiKey?: string, allowParallel = false) {
   const child = utilityProcess.fork(path.join(__dirname, 'worker.mjs'), [], { serviceName: 'LocalCode Agent', stdio: 'pipe', env: { ...process.env, LOCALCODE_DATA_DIR: dataDir, TEMP: cacheDir, TMP: cacheDir } });
   workers.set(sessionId, child);
   let workerPid: number | undefined;
@@ -335,14 +336,15 @@ function createWorker(sessionId: string, apiKey?: string) {
     if (!run || run.child !== child || event.sessionId !== sessionId || event.runId !== run.runId) return;
     // Permits must never await inside the event persistence queue: the holder needs it too.
     if (event.type === 'request_acquire') {
-      run.clock?.setActive(false);
+      if (run.cancelRequested || !event.requestId) return;
+      if (!requestScheduler.hasActive(run.requestGroup, run.runId)) run.clock?.setActive(false);
       requestScheduler.acquire(run.requestGroup, run.runId, event.requestId, () => {
         if (runs.get(sessionId) === run && !run.cancelRequested) { run.clock?.setActive(true); child.postMessage({ type: 'request_grant', runId: run.runId, requestId: event.requestId } satisfies TransportGrant); }
         else requestScheduler.cancel(run.runId);
-      }); return;
+      }, allowParallel && event.child === true); return;
     }
     if (event.type === 'request_release') { requestScheduler.release(run.requestGroup, run.runId, event.requestId, Number.isFinite(event.cooldownUntil) ? event.cooldownUntil : 0); return; }
-    if (event.type === 'request_cancel') { requestScheduler.cancel(run.runId, event.requestId); return; }
+    if (event.type === 'request_cancel') { if (event.requestId) requestScheduler.cancel(run.runId, event.requestId); return; }
     eventQueue = eventQueue.then(() => { if (runs.get(sessionId)?.child === child) return processEvent(event); }).catch(error => { log.write(`Agent event: ${error.message}\n`); });
   });
   child.on('exit', code => {
@@ -396,6 +398,7 @@ async function stopRunOnce(sessionId: string) {
   }
 }
 
+const agentMode = z.enum(['off','auto','ultra']).optional();
 const schemas: Record<string, z.ZodType> = {
   bootstrap: z.undefined(), pickProject: z.undefined(), createSession: id.nullish(), openSession: id,
   moveSession: z.object({ sessionId: id, projectId: id }).strict(),
@@ -407,13 +410,13 @@ const schemas: Record<string, z.ZodType> = {
   deleteSession: id,
   resumeInterrupted: z.object({sessionId:id,runId:id,providerId,modelId:z.string().min(1).max(200).optional()}).strict(),
   send: z.object({ sessionId: id, prompt: z.string().trim().max(30000), providerId, modelId: z.string().min(1).max(200).optional(), draftKey: z.string().regex(/^[A-Za-z0-9:_-]{1,160}$/).optional(),
-    attachmentIds: z.array(id).max(10).optional(), approvalMode: z.enum(['ask','auto','full']).optional(), workMode: z.enum(['execute','plan']).optional(),
+    attachmentIds: z.array(id).max(10).optional(), agentMode, approvalMode: z.enum(['ask','auto','full']).optional(), workMode: z.enum(['execute','plan']).optional(),
     goal: z.object({objective:z.string().trim().min(1).max(10000),budgetMs:z.number().int().min(900000).max(86400000)}).strict().optional() }).strict(), stop: id,
   approve: z.object({ runId: id, approvalId: z.string().min(1).max(200), allow: z.boolean(), scope: z.enum(['once','session']).optional() }).strict(),
   pickAttachments: z.object({draftKey:z.string().regex(/^[A-Za-z0-9:_-]{1,160}$/),folders:z.boolean().optional()}).strict(),
   importAttachments: z.object({draftKey:z.string().regex(/^[A-Za-z0-9:_-]{1,160}$/),files:z.array(z.object({name:z.string().min(1).max(250),data:z.string().max(14*1024*1024)}).strict()).min(1).max(10)}).strict(),
   answerQuestion: z.object({sessionId:id,runId:id,questionId:z.string().min(1).max(200),answers:z.array(z.array(z.string().max(4000)).max(20)).max(3).nullable()}).strict(),
-  acceptPlan: z.object({sessionId:id,planId:z.string().min(1).max(200),providerId,modelId:z.string().min(1).max(200).optional()}).strict(),
+  acceptPlan: z.object({sessionId:id,agentMode,planId:z.string().min(1).max(200),providerId,modelId:z.string().min(1).max(200).optional()}).strict(),
   controlGoal: z.object({sessionId:id,goalId:id,action:z.enum(['pause','resume','clear','budget']),budgetMs:z.number().int().min(900000).max(86400000).optional(),providerId:providerId.optional(),modelId:z.string().min(1).max(200).optional()}).strict(),
   listFiles: z.object({ projectId: id, directory: z.string().max(2048).optional() }).strict(), readFile: z.object({ projectId: id, path: relPath }).strict(),
   artifactInfo: z.object({ projectId: id, path: z.string().min(1).max(4096), inputKind: z.enum(['path', 'reference']).optional() }).strict(),
@@ -531,7 +534,7 @@ async function invoke(method: string, arg: any) {
       if (runs.has(arg.sessionId) || starting.has(arg.sessionId)) throw new Error('请等待当前计划轮结束。');
       const session = store.session(arg.sessionId); const plan = session.plan;
       if (!plan || plan.id !== arg.planId || plan.status !== 'proposed') throw new Error('计划已失效。');
-      const result = await startRun({sessionId:arg.sessionId,prompt:`请实施以下已确认的计划：\n${plan.text}`,providerId:arg.providerId,modelId:arg.modelId,workMode:'execute',approvalMode:session.approvalMode});
+      const result = await startRun({sessionId:arg.sessionId,prompt:`请实施以下已确认的计划：\n${plan.text}`,providerId:arg.providerId,modelId:arg.modelId,workMode:'execute',agentMode:arg.agentMode,approvalMode:session.approvalMode});
       await store.acceptPlan(arg.sessionId,arg.planId); emit({type:'state_changed'}); return result;
     }
     case 'controlGoal': {
