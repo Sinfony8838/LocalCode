@@ -165,6 +165,18 @@ describe('gated delegation', () => {
       .toEqual({ citationCount: 3, verifiedCount: 1 });
   });
 
+  it('classifies a shared investigation deadline separately from a user abort', async () => {
+    const telemetry = vi.fn();
+    const gate = new DelegationController('gated', ctx, telemetry);
+    const deadline = new AbortController();
+    const result = await gate.explore(input, 10, deadline.signal, async () => {
+      deadline.abort(new DOMException('shared deadline', 'TimeoutError'));
+      return 'late';
+    }, 'p1', 'system');
+    expect(result).not.toContain('late');
+    expect(telemetry).toHaveBeenCalledWith('delegation_end', expect.objectContaining({status:'fallback',reason:'timeout'}));
+  });
+
   it('drops an unsupported child conclusion, falls back on timeout, and propagates parent cancellation', async () => {
     const telemetry = vi.fn();
     const gate = new DelegationController('gated', ctx, telemetry);

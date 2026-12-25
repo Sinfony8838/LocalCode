@@ -27,6 +27,7 @@ export interface RunProgress { phase: 'waiting' | 'thinking' | 'output' | 'tool'
 export interface ChatMessage { id: string; role: 'user' | 'assistant'; text: string; createdAt: string; runId?: string; partial?: boolean; parts?: MessagePart[]; attachments?: AttachmentInfo[]; automatic?: boolean }
 export interface RunFileChange { path: string; kind: 'created' | 'modified' | 'deleted'; additions: number | null; deletions: number | null; source: 'file_tool' | 'workspace'; conflict?: boolean }
 export interface RunSummary {
+  investigations?: import('./investigation-summary').InvestigationSummary;
   agentMode?: AgentMode; childToolCalls?: number;
   recoverable?: boolean; resumedFrom?: string; verifiedWrites?: string[]; repairedWrites?: string[]; recoveryVersion?: 1; toolAllowance?: number;
   runId: string; startedAt: string; endedAt?: string; durationMs?: number; status: 'running' | 'completed' | 'failed' | 'interrupted';
@@ -56,6 +57,7 @@ export type AgentEvent = { runId: string; sessionId: string; recordedAt?: string
  | { type: 'progress'; progress: RunProgress }
  | { type: 'message_end'; messageId: string; text: string }
  | { type: 'child_usage'; used: number }
+ | { type: 'investigations'; summary: import('./investigation-summary').InvestigationSummary }
  | { type: 'tool_start'; toolCallId: string; name: string; args: unknown }
  | { type: 'tool_result'; toolCallId: string; result: string; isError: boolean }
  | { type: 'approval'; approval: Approval }

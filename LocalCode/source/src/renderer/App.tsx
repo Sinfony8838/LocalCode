@@ -13,6 +13,7 @@ import { ApprovalCard, GoalCard, PlanCard, QuestionCard } from './AgentControls'
 import TaskSidebar, { MoveTaskDialog, ProjectPicker } from './TaskNavigation';
 import { ArtifactContext, ArtifactLink, ArtifactMenu, ArtifactPanel, ExternalWebLink, isBareFileMention, isFileReference, markdownUrl, useArtifactController } from './Artifacts';
 import RunSummary, { RecoveryCard, RunTiming } from './RunSummary';
+import { InvestigationStatus } from './InvestigationStatus';
 import ChangeCheckpointDialog from './ChangeCheckpointDialog';
 import { reduceAgentEvent } from '../shared/session-events';
 import { providerModels } from '../shared/providers';
@@ -30,6 +31,10 @@ import type {
   MessagePart, RunProgress, AgentEvent, AppSettings, Bootstrap, ChangeCheckpointPreview, ChangeView, ChatMessage, FileEntry, FileView, RunSummary as RunSummaryRecord,
   ModelHealth, Project, ProviderConfig, RunStatus, SessionView, Theme, ToolRecord, SidebarPreferences,
 } from '../shared/contracts';
+
+function canFillExample(draft: ComposerDraft) {
+  return !draft.text && !draft.attachments.length && !draft.goal;
+}
 
 const STATUS_LABELS: Record<RunStatus, string> = {
   idle: '准备就绪', running: '正在处理', awaiting_approval: '等待批准', awaiting_input: '等待回答',
@@ -348,6 +353,17 @@ export default function App() {
     setDrafts(previous => ({ ...previous, [key]: { ...(previous[key] || fallback), ...patch } }));
   };
 
+  const examplesDisabled = busy || actionPending || importing || !!activeSession?.goal || !canFillExample(draft);
+  const fillExample = (text: string) => {
+    if (examplesDisabled || importLocks.current.has(draftKey) || sendLocks.current.has(draftKey)) return;
+    setDrafts(previous => {
+      const current = previous[draftKey] || draft;
+      if (!canFillExample(current)) return previous;
+      return { ...previous, [draftKey]: { ...current, text } };
+    });
+    textareaRef.current?.focus();
+  };
+
   const attach = async (files?: File[], folders = false) => {
     const key = draftKey;
     if (importLocks.current.has(key) || pendingActions[key]) return;
@@ -582,15 +598,17 @@ export default function App() {
             {project ? t('你想在 {name} 中做些什么？', { name: project.name }) : t('我们从哪里开始？')}
             {project && <button className="icon-button" style={{ marginLeft: 8, verticalAlign: 'middle', display: 'inline-flex' }} title={t("重命名项目")} aria-label={t("重命名项目")} onClick={() => { setRenameProjectId(project.id); setRenameProjectName(project.name); }}><SquarePen size={16} /></button>}
           </h2>
-          <p>{project ? t('和 LocalCode 一起工作') : t('直接开始对话，也可以选择项目处理文件')}</p>
+          <p>{!project ? t('直接开始对话，也可以选择项目处理文件')
+            : examplesDisabled ? t('示例仅在草稿为空时可用。') : t('选择示例填入草稿，编辑后再发送。')}</p>
           {project && <>
             <div className="project-location"><FolderOpen size={14} /><span title={project.path}>{project.path}</span></div>
             <div className="starter-grid">
               {[
-                { icon: Search, title: t("理解这个项目"), text: t("浏览项目目录，概括主要文件和入口。暂时不要修改文件。") },
-                { icon: Code2, title: t("完成一个小改动"), text: t("我想完成一个小改动。先查看项目结构，等我说明具体需求。") },
-                { icon: ShieldCheck, title: t("检查现有代码"), text: t("查看项目中的关键代码，找出一个值得修复的问题，先解释依据。") },
-              ].map(item => <button className="starter-card" key={item.title} onClick={() => { updateDraft({ text: item.text }); textareaRef.current?.focus(); }}><item.icon size={18} strokeWidth={1.6} /><span>{item.title}</span><ArrowUpRight size={13} /></button>)}
+                { icon: Search, title: t('追踪入口调用'), text: t('从项目入口追踪一次函数调用，给出调用处和定义处的相对路径与行号。无法确认时说明原因。不要修改文件或运行命令。') },
+                { icon: Code2, title: t('查找测试用例'), text: t('找出一条测试，说明它验证了什么，给出断言和对应实现的相对路径与行号。找不到时说明查过的范围。不要修改文件或运行命令。') },
+                { icon: ShieldCheck, title: t('检查边界条件'), text: t('检查一处边界条件，给出示例输入、预期行为和代码依据，附相对路径与行号。标出尚未验证的推断。不要修改文件或运行命令。') },
+              ].map(item => <button type="button" className="starter-card" key={item.title} title={item.text} disabled={examplesDisabled}
+                onClick={() => fillExample(item.text)}><item.icon size={18} strokeWidth={1.6} /><span>{item.title}</span><ArrowUpRight size={13} /></button>)}
             </div>
           </>}
         </div> : <div className="message-list">
@@ -604,6 +622,7 @@ export default function App() {
                 sessionId: session.id, runId: session.runId!, providerId: provider.id, modelId: provider.model,
               }));
             }} />
+          {busy && <InvestigationStatus run={activeSession.runs?.at(-1)} live />}
           {busy && !activeSession.approval && !activeSession.question && <ProgressIndicator progress={activeSession.progress} />}
           {activeSession.error && !(activeSession.status === 'interrupted' && activeSession.runs?.at(-1)?.recoverable) && <div className="inline-error"><AlertCircle size={16} /><div><strong>{t("任务遇到问题")}</strong><p>{t(activeSession.error)}</p></div></div>}
         </div>}

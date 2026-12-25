@@ -1,4 +1,5 @@
 import type { AgentEvent, SessionView } from './contracts';
+import { readInvestigation } from './investigation-summary';
 
 /** Shared immutable reducer: disk snapshots and live UI must interpret events identically. */
 export function reduceAgentEvent(session: SessionView, event: AgentEvent): SessionView {
@@ -46,6 +47,13 @@ export function reduceAgentEvent(session: SessionView, event: AgentEvent): Sessi
       else next.messages.push({ id: event.messageId, role: 'assistant', text: event.text, createdAt: at, runId: event.runId });
       if (activeRun && event.text.trim()) activeRun.finalMessageId = event.messageId;
       break;
+    case 'investigations': {
+      if (activeRun?.agentMode === 'auto' || activeRun?.agentMode === 'ultra') {
+        const summary = readInvestigation(event.summary, activeRun.investigations);
+        if (summary) activeRun.investigations = summary;
+      }
+      break;
+    }
     case 'child_usage':
       // Parallel children report a per-run high-water mark, never a delta.
       if (activeRun && Number.isSafeInteger(event.used) && event.used > (activeRun.childToolCalls ?? 0)) {

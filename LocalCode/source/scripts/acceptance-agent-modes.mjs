@@ -58,14 +58,17 @@ try {
     fixture.queue.push({tool:{name:'read_file',args:{path:'seed.txt'}}});
     for (let i=0;i<children;i++) fixture.queue.push({gate,tool:{name:'read_file',args:{path:'details.txt'}}});
     for (let i=0;i<children;i++) fixture.queue.push({text:'details.txt:1'});
-    fixture.queue.push({text:'checked '+mode});
-    await input.fill(mode==='auto'?'Check seed; verify billing':'Check billing; verify compliance');
+    fixture.queue.push({text:mode==='off' ? '已查看 seed.txt，本轮仅检查入口。' : '在 details.txt 第 1 行找到了 billing 和 compliance。这里只验证了配置项是否存在。'});
+    await input.fill(mode==='auto'?'检查 seed 配置。验证 billing 标记。':'检查 billing 配置。验证 compliance 标记。');
     await page.getByRole('button',{name:'发送任务',exact:true}).click();
     try {
       // Two held child requests must both reach the HTTP server before either
       // response is released. Tool scheduling alone cannot pass this check.
       await poll(()=>fixture.requests.length>=before+1+children,mode+' requests in flight',15000);
-      if(children) assert.equal(await picker.isDisabled(),true);
+      if(children) {
+        assert.equal(await picker.isDisabled(),true);
+        await page.getByText('正在进行 '+children+' 项只读调查',{exact:true}).waitFor({timeout:8000});
+      }
     } finally { release(); }
     if(!schedulingSession) schedulingSession=(await api('bootstrap')).sessions[0];
     await poll(async()=>(await chat(schedulingSession.id)).runId!==previousRun,'new scheduling run');
@@ -73,6 +76,12 @@ try {
     assert.equal(schedulingSession.agentMode, mode);
     assert.equal(schedulingSession.runs.at(-1).agentMode, mode);
     assert.equal(schedulingSession.runs.at(-1).childToolCalls, children);
+    const details = schedulingSession.runs.at(-1).investigations;
+    if (children) {
+      assert.equal(details.system,children);
+      assert.equal(details.verified,children);
+      assert.equal(details.requests,children*2);
+    } else assert.equal(details,undefined);
     const requests=fixture.requests.slice(before);
     assert.equal(requests.length,2+2*children);
     const tools=request=>request.body.tools.map(t=>t.function.name);
@@ -87,7 +96,32 @@ try {
   }
   await page.reload(); await input.waitFor();
   assert.equal(await picker.inputValue(),'ultra');
+  const results = page.locator('details.investigations');
+  await results.nth(1).locator('summary').click();
+  assert.match(await results.nth(1).innerText(),/引用核验通过 2 项/);
+  assert.match(await results.nth(1).innerText(),/子模型请求尝试 4 次/);
   await page.screenshot({path:path.join(root,'scheduling.png')});
+  await picker.selectOption('auto');
+  const files = Array.from({length:7},(_,i)=>'module-'+i+'.txt');
+  for (const name of files) await fs.writeFile(path.join(projectPath,name),'configuration');
+  const beforeLimit = fixture.requests.length;
+  fixture.queue.push({tool:{name:'read_file',args:{path:'seed.txt'}}},
+    {tools:files.map(name=>({name:'read_file',args:{path:name}}))},
+    {text:'子调查没有返回可核实的内容。主任务已确认 seed.txt 中的入口配置，计费规则仍需进一步核对。'});
+  await input.fill('检查 seed 配置。验证 billing 规则。');
+  await page.getByRole('button',{name:'发送任务',exact:true}).click();
+  await poll(async()=>(await chat(schedulingSession.id)).runId!==schedulingSession.runId,'new quota run');
+  const limited = (await settle(schedulingSession.id)).runs.at(-1);
+  assert.equal(limited.investigations.limit,1);
+  assert.equal(limited.investigations.verified,0);
+  assert.equal(limited.childToolCalls,6);
+  assert.equal(fixture.requests.length-beforeLimit,3);
+  await page.reload(); await input.waitFor();
+  await results.nth(2).locator('summary').click();
+  assert.match(await results.nth(2).innerText(),/已交回主任务核对/);
+  await results.nth(2).scrollIntoViewIfNeeded();
+  await page.screenshot({path:path.join(root,'investigation-fallback.png')});
+  checks.push('live and persisted read-only checks, verified citations, extra requests, six-tool limit and continued parent after rejection');
   await page.getByRole('button',{name:'新建任务',exact:true}).click();
   assert.equal(await picker.count(),0);
   checks.push('Auto (High), Off and Ultra persisted through the real composer; 1/0/2 read-only child tools; two Ultra HTTP requests held concurrently; no scheduling in projectless UI');
@@ -190,8 +224,10 @@ try {
   await fs.writeFile(indexPath,JSON.stringify(persisted));await launch();
   assert.equal((await chat(other.id)).agentMode,'off');
   const restored=await chat(schedulingSession.id);
-  assert.equal(restored.agentMode,'ultra');
-  assert.deepEqual(restored.runs.map(r=>[r.agentMode,r.childToolCalls]),[['auto',1],['off',0],['ultra',2]]);
+  assert.equal(restored.agentMode,'auto');
+  assert.deepEqual(restored.runs.map(r=>[r.agentMode,r.childToolCalls]),[['auto',1],['off',0],['ultra',2],['auto',6]]);
+  assert.deepEqual(restored.runs.map(r=>r.investigations?.verified),[1,undefined,2,0]);
+  assert.equal(restored.runs.at(-1).investigations.limit,1);
   checks.push('restart preserves scheduling and actual child usage; legacy conversations and projectless sends stay Off');
   assert.equal((await chat(paused.id)).goal.status,'paused');assert.equal((await chat(paused.id)).approval,undefined);
   fixture.queue.push({tool:{name:'powershell',args:{command:'Start-Sleep -Seconds 30'}}});

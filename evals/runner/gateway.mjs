@@ -1,7 +1,7 @@
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { randomUUID } from 'node:crypto';
-import { MODEL, MAX_OUTPUT } from './budget.mjs';
+import { MODEL, MODEL_SNAPSHOT, MAX_OUTPUT } from './budget.mjs';
 
 const endpoint = 'https://api.deepseek.com';
 function headers() {
@@ -21,7 +21,7 @@ export function deepseekRequest(body, signal) {
 
 // No user-supplied URL or credentials cross the worker boundary. The exact same
 // gateway handles parent, child, SDK compaction and transport-level retries.
-export async function openGateway(ledger, send, privatePaths = [], { observeRequest, requireUsage = false } = {}) {
+export async function openGateway(ledger, send, privatePaths = [], { observeRequest, requireUsage = false, verifyModel = false } = {}) {
   const token = randomUUID();
   const state = { stop: null, status: null, truncated: 0, usageBlocked: false };
   const active = new Set();
@@ -61,7 +61,7 @@ export async function openGateway(ledger, send, privatePaths = [], { observeRequ
       const body = JSON.stringify({
         model: MODEL, messages: payload.messages, tools: payload.tools, stream: true,
         stream_options: { include_usage: true }, thinking: { type: 'disabled' },
-        max_tokens: MAX_OUTPUT, temperature: 0.2
+        max_tokens: MAX_OUTPUT, temperature: 0.2, ...(verifyModel ? { parallel_tool_calls: false } : {})
       });
       // Text only. Bound token expansion by UTF-8 bytes, with template overhead
       // per message/tool and a fixed margin. Reject oversize requests locally.
@@ -70,8 +70,10 @@ export async function openGateway(ledger, send, privatePaths = [], { observeRequ
       if (state.stop) return reject(403, state.stop);
       const id = bound <= 600000 ? ledger.reserve(bound, MAX_OUTPUT) : null;
       if (!id) { state.stop = 'budget'; return reject(403, state.stop); }
+      let snapshot;
       function settle(usage) {
-        if (!ledger.settle(id, usage) && requireUsage) {
+        if (verifyModel && !snapshot) state.stop ??= 'provider_unidentified';
+        if (!ledger.settle(id, usage, verifyModel ? snapshot ?? 'unknown' : undefined) && requireUsage) {
           state.usageBlocked = true;
           state.stop ??= 'budget';
         }
@@ -106,6 +108,13 @@ export async function openGateway(ledger, send, privatePaths = [], { observeRequ
           if (!value) continue;
           const data = JSON.parse(value);
           if (data.error) throw Error('Stream error');
+          if (verifyModel && data.model != null) {
+            const name = [MODEL, MODEL_SNAPSHOT].find(v => v.toLowerCase() === String(data.model).toLowerCase());
+            if (!name || (snapshot && snapshot !== name)) {
+              state.stop ??= 'provider_changed';
+              snapshot = 'unknown';
+            } else snapshot = name;
+          }
           if (data.usage?.prompt_tokens) usage = data.usage;
           if (data.choices?.some(c => c.finish_reason === 'length')) state.truncated++;
         }

@@ -1,4 +1,5 @@
 import { agentModeTranslations } from './locales/agent-modes';
+import { investigationTranslations } from './locales/investigations';
 import { appTranslations } from './locales/app';
 import { modelTranslations } from './locales/models';
 import { auxiliaryTranslations } from './locales/auxiliary';
@@ -15,6 +16,7 @@ export function isAppLocale(value: unknown): value is AppLocale {
   return typeof value === 'string' && (APP_LOCALES as readonly string[]).includes(value);
 }
 export const translations: Record<string, readonly [string, string, string]> = {
+  ...investigationTranslations,
   ...agentModeTranslations, ...appTranslations, ...modelTranslations, ...auxiliaryTranslations, ...backendTranslations, ...backendMessageTranslations, ...taskTranslations, ...petTranslations,
 };
 export type TranslationValues = Record<string, string | number>;

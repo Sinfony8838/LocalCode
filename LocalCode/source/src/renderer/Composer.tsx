@@ -170,7 +170,7 @@ export default function Composer({ draft, onChange, textareaRef, choices, select
           {item.directory ? <Folder size={15} /> : <FileText size={15} />}<span>{item.name}</span><small>{item.path}</small>
         </button>)}
       </div>}
-      {projectId && <AgentModePicker mode={draft.agentMode} disabled={locked || settingsOpen} onChange={agentMode => onChange({ agentMode })} />}
+      {projectId && <AgentModePicker mode={draft.agentMode} local={local} disabled={locked || settingsOpen} onChange={agentMode => onChange({ agentMode })} />}
       <div className="composer-toolbar"><div className="composer-options">
         <button ref={addTrigger} className="icon-button composer-add" type="button" aria-label={t("添加附件或模式")} title={t("添加")} aria-haspopup="menu" aria-expanded={menu === 'add'} disabled={pending} onClick={() => setMenu(menu === 'add' ? undefined : 'add')}><Plus size={23} strokeWidth={1.8} /></button>
         <button ref={permissionTrigger} className={`permission-trigger ${draft.approvalMode === 'full' ? 'full-access' : ''}`} type="button" aria-label={t("审批模式")} title={t(permission.detail)} aria-haspopup="menu" aria-expanded={menu === 'permission'} disabled={locked} onClick={() => setMenu(menu === 'permission' ? undefined : 'permission')}><permission.Icon size={18} /><span>{t(permission.label)}</span></button>

@@ -29,6 +29,23 @@ jobs:
           node evals/runner/matrix.mjs --regrade $run.FullName
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -X utf8 -B evals/analysis/metrics.py $run.FullName evals/evidence/summary
+      - name: Check child quotas and generate the offline comparison
+        shell: pwsh
+        working-directory: LocalCode/source
+        run: |
+          $output = node ../../evals/runner/child-quota-probe.mjs
+          if ($LASTEXITCODE -ne 0) { $output; exit $LASTEXITCODE }
+          $batch = $output[0]
+          node ../../evals/runner/quota-report.mjs $batch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item -LiteralPath (Join-Path $batch 'quota-report.html') -Destination (Join-Path $env:RUNNER_TEMP 'quota-report.html')
+      - name: Retain the standalone report only
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: LocalCode-offline-investigations
+          path: ${{ runner.temp }}/quota-report.html
+          if-no-files-found: error
+          retention-days: 14
   validate:
     runs-on: windows-latest
     steps:
@@ -78,7 +95,7 @@ jobs:
       - name: Verify offline evaluation, replay and reports
         shell: pwsh
         run: |
-          node --test "evals/tests/*.test.mjs"
+          node --test --test-concurrency=2 "evals/tests/*.test.mjs"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B -m unittest discover -s evals/analysis
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -4,6 +4,7 @@ import { ChevronDown, Files } from 'lucide-react';
 import type { RunSummary as Summary, SessionView } from '../shared/contracts';
 import { ArtifactLink } from './Artifacts';
 import { agentModeLabel } from './AgentModePicker';
+import { InvestigationStatus } from './InvestigationStatus';
 
 export function runDuration(ms = 0) {
   const seconds = Math.max(0, Math.floor(ms / 1000));
@@ -16,7 +17,10 @@ export function RunTiming({ run }: { run: Summary }) {
   return <div className={`run-timing ${run.status}`}>
     {run.status !== 'completed' && <><span>{run.status === 'failed' ? t('本轮运行失败') : t('本轮已停止')}</span><span aria-hidden="true">·</span></>}
     <span>{t('用时 {duration}', { duration: runDuration(run.durationMs) })}</span>
-    {(run.agentMode === 'auto' || run.agentMode === 'ultra') && <span>· {agentModeLabel(run.agentMode)} · {t('子 Agent 工具调用 {count} 次', { count: run.childToolCalls ?? 0 })}</span>}
+    {(run.agentMode === 'auto' || run.agentMode === 'ultra') && <>
+      <span>· {agentModeLabel(run.agentMode)}</span>
+      <InvestigationStatus run={run} />
+    </>}
   </div>;
 }
 

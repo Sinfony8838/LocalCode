@@ -77,9 +77,12 @@ export async function providerFixture(secret) {
         const delta = (delta, finish_reason = null) => res.write(`data: ${JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', model: body.model, choices: [{ index: 0, delta, finish_reason }] })}\n\n`);
         delta({ role: 'assistant' });
         if (next.thinking) { for (const piece of parts(next.thinking)) delta({ reasoning_content: piece }); if (await pause()) return; for (const piece of parts(next.thinkingTail)) delta({ reasoning_content: piece }); if (next.tailGate) await next.tailGate; }
-        if (tool) delta({ tool_calls: [{ index: 0, id: 'call_fixture', type: 'function', function: { name: tool.name, arguments: JSON.stringify(tool.args) } }] });
+        if (next.tools) delta({tool_calls: next.tools.map(({name,args},index) => ({
+          index, id:'batch_'+index, type:'function', function:{name,arguments:JSON.stringify(args)}
+        }))});
+        else if (tool) delta({ tool_calls: [{ index: 0, id: 'call_fixture', type: 'function', function: { name: tool.name, arguments: JSON.stringify(tool.args) } }] });
         else for (const piece of parts(next.text)) delta({ content: piece });
-        delta({}, tool ? 'tool_calls' : 'stop');
+        delta({}, tool || next.tools ? 'tool_calls' : 'stop');
         // Match the final choices-free usage chunk of streamed chat completions.
         res.write(`data: ${JSON.stringify({ id: 'fixture', object: 'chat.completion.chunk', model: body.model, choices: [], usage: { prompt_tokens: 12, completion_tokens: 10, total_tokens: 22 } })}\n\n`);
         res.write('data: [DONE]\n\n');

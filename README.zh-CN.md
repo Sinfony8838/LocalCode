@@ -4,21 +4,21 @@
 
 [English](README.md) | **简体中文**
 
-面向 Windows 的本地编程桌面：Electron + React + TypeScript，每个会话独立运行 Agent，默认用本机 Ollama 推理。可读取和编辑项目、查看修改、审批终端命令、恢复会话；支持简体中文、英文、日文和韩文。可选接入 OpenAI Chat Completions、Responses、Anthropic Messages。
+LocalCode 是面向 Windows 开发者的编程助手。可以从项目入口追踪调用、核对引用行、审批终端命令，最后对照文件差异决定是否保留修改。每个会话独立运行 Agent，默认使用本机 Ollama，也可接入 OpenAI Chat Completions、Responses 或 Anthropic Messages。
 
-本仓库公开完整应用架构、源码、测试、依赖锁及一键部署脚本。
+**体验 0.2.17 源码**　解压当前源码 ZIP 并运行 `Setup.cmd`。使用云端 API 或已有 Ollama 时选 2。打开项目，选择「追踪入口调用」，示例只填入空白草稿，编辑后再发送。需要强制只读时，先开启「计划」模式。
 
-**源码 0.2.16** 新增按会话保存的 Agent 调度。新项目会话默认 Auto（High），可用 Off 关闭，或用 Ultra 优先并行调查和复核。子 Agent 只读，可能增加模型请求。缺少档位记录的旧会话默认 Off。[使用说明](LocalCode/source/docs/AGENT_MODES.md) · [更新日志](CHANGELOG.md) · [开源实现来源](LocalCode/source/THIRD_PARTY_NOTICES.md)
+| 你要做什么 | 如何选择 |
+| --- | --- |
+| 只让主 Agent 工作 | 选 **Off**。没有档位记录的旧会话默认使用这一档。 |
+| 跨文件查证 | 新项目会话默认 **Auto（High）**，可按需启动只读调查。**Ultra** 优先独立复核。本地 Ollama 串行处理请求，外部模型可以并行，可能增加费用。 |
+| 判断任务是否还能继续 | 子任务达到工具上限时，主任务仍可继续。展开调查摘要，查看引用核验结果及交回主任务的原因。Auto 和 Ultra 下，外部模型缺少用量回执时会暂停后续请求，需先核账。 |
 
-[五组离线演示](evals/DISPATCH.zh-CN.md)区分主模型申请、系统启动、请求重叠和实际交付的引用。[12 题工程矩阵](evals/ENGINEERING.zh-CN.md)保留原有三组对照。旧版真实试跑允许委派的 4 次尝试均未申请，动态调度的实际收益仍待验证。[演示与验收结果](docs/AGENT_INTERVIEW.zh-CN.md)
+**0.2.16 真实试跑**　DeepSeek Flash 在两道任务上各跑五组。10 次尝试中，2 份补丁通过、5 份未达标、3 次中止且未产生补丁。主模型没有申请委派，系统启动的 4 项调查全部取消，请求重叠为零。0.2.17 修复后通过 6 项模拟对照，尚未复跑付费模型，无法据此判断实际提速或正确率收益。
 
-“设置 → 桌宠”提供预览与自定义宠物库。通过专用 `create-desktop-pet` Skill，可在项目中使用所选聊天模型组织制作流程，并调用独立图片 API 生成、校验和预览图集，再导入为自己的桌宠。公开构建不附带第三方角色素材。详见[自定义桌宠](docs/CUSTOM_PETS.md#中文使用说明)。
+[产品案例](docs/PRODUCT_CASE.zh-CN.md) · [复现故障与修复](evals/RELIABILITY.zh-CN.md) · [单次任务排障](docs/RUN_HEALTH.zh-CN.md) · [开发与评测演示](docs/AGENT_INTERVIEW.zh-CN.md) · [更新日志](CHANGELOG.md)
 
-任务可直接开始，无需先指定项目文件夹；需要时在输入框上方选择项目，或将已有非项目任务移入项目并保留上下文。项目支持置顶和任务列表折叠，侧栏偏好重启后保留。任务菜单可**归档**任务（移入可折叠的“已归档”分组并可恢复；进行中的目标会暂停），或在确认后**删除**任务，同时清除其修改快照、Agent 对话记录和附件副本。任务运行期间这两项操作不可用。文件名直接融入正文，每轮最终总结后保留一个复制按钮。详见[任务与项目](docs/TASKS_AND_PROJECTS.md#中文使用说明)。
-
-聊天排版采用系统无衬线字体，默认正文 14 px、行高 24 px、段间距 12 px；可在“设置 → 外观”调整字号。停止状态和用时合并为一行，成功运行的用时显示在最终回复前；文件卡片先显示三个文件，其余可展开。固定统计范围说明不再占用聊天空间，实际统计异常仍会显示。
-
-> **Windows 下载：** [LocalCode 0.2.12 — Windows x64 便携包](https://github.com/Sinfony8838/LocalCode/releases/tag/v0.2.12)。校验 `SHA256SUMS.txt` 后完整解压，双击 `Start.cmd`。更新前备份旧目录，并将新版解压到新目录，详见下文。
+> **历史便携包**　[Windows x64 v0.2.12](https://github.com/Sinfony8838/LocalCode/releases/tag/v0.2.12) 发布时尚无上述调度功能。校验 `SHA256SUMS.txt` 后完整解压并运行 `Start.cmd`。更新前请备份已有目录。
 
 ## 界面与回复语言
 
@@ -45,7 +45,7 @@
 | 下载的是什么 | 怎么辨认 | 第一步 |
 | --- | --- | --- |
 | GitHub **Code → Download ZIP** 或自动生成的 **Source code** 源码压缩包 | 有 `LocalCode/source/package.json`，没有已打包桌面 | 运行 `Setup.cmd`；使用云端 API 或已有 Ollama 时选 **2 — 仅桌面** |
-| GitHub Release 的 **Windows x64 便携包** | `LocalCode-0.2.12-windows-x64.zip` 内有 `READ-ME-FIRST.txt` 和 `LocalCode/app/current.txt` | 完整解压，再运行 `Start.cmd`；Actions 产物需额外解压外层 ZIP |
+| GitHub Release 的 **历史 Windows x64 便携包** | `LocalCode-0.2.12-windows-x64.zip` 内有 `READ-ME-FIRST.txt` 和 `LocalCode/app/current.txt` | 完整解压后运行 `Start.cmd`。Actions 产物需额外解压外层 ZIP。 |
 
 如果该次工作流没有成功且未过期的产物，就没有对应的便携下载。修改源码 ZIP 的名字或只复制启动器，不能让源码变成可运行程序。
 
@@ -61,7 +61,7 @@
 
 打开 LocalCode 不会替项目安装语言运行时或构建工具。Python、Node.js 等项目可能仍有自己的环境要求，这与桌面本身无需全局安装这些工具不同。
 
-### 便携桌面版：解压即开
+### 历史便携桌面版 0.2.12
 
 在 [GitHub Release](https://github.com/Sinfony8838/LocalCode/releases/tag/v0.2.12) 下载 **`LocalCode-0.2.12-windows-x64.zip`** 与 **`SHA256SUMS.txt`**，公开发行附件无需登录 GitHub。用 `Get-FileHash -Algorithm SHA256` 核对 ZIP 的校验值，完整解压应用目录后双击 `Start.cmd`。自动生成的 Source code ZIP 是源码，需要构建；Actions 仍是临时验证产物，下载需登录，且需再解压内层应用 ZIP。
 
@@ -177,6 +177,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\Setup.ps1 -Model qwen3.5:2
 - HTML 支持交互脚本及项目内相对路径资源，预览在隔离框架中运行，阻止联网和访问 Agent。文件统计采用有范围上限的项目快照，明确提示统计限制及同时发生的外部修改。
 
 使用方式、统计边界及验证命令见[整轮总结与文件预览说明](docs/TURN_SUMMARIES_AND_PREVIEWS.md)（英文）。
+
+## 任务、外观与桌宠
+
+任务可直接开始，无需先指定项目文件夹；需要时在输入框上方选择项目，或将已有非项目任务移入项目并保留上下文。项目支持置顶和任务列表折叠，侧栏偏好重启后保留。任务菜单可**归档**任务（移入可折叠的“已归档”分组并可恢复；进行中的目标会暂停），或在确认后**删除**任务，同时清除其修改快照、Agent 对话记录和附件副本。任务运行期间这两项操作不可用。文件名直接融入正文，每轮最终总结后保留一个复制按钮。详见[任务与项目](docs/TASKS_AND_PROJECTS.md#中文使用说明)。
+
+聊天排版采用系统无衬线字体，默认正文 14 px、行高 24 px、段间距 12 px；可在“设置 → 外观”调整字号。停止状态和用时合并为一行，成功运行的用时显示在最终回复前；文件卡片先显示三个文件，其余可展开。固定统计范围说明不再占用聊天空间，实际统计异常仍会显示。
+
+“设置 → 桌宠”提供预览与自定义宠物库。通过专用 `create-desktop-pet` Skill，可在项目中使用所选聊天模型组织制作流程，并调用独立图片 API 生成、校验和预览图集，再导入为自己的桌宠。公开构建不附带第三方角色素材。详见[自定义桌宠](docs/CUSTOM_PETS.md#中文使用说明)。
+
+[调度说明](LocalCode/source/docs/AGENT_MODES.md) · [五组离线演示](evals/DISPATCH.zh-CN.md) · [12 题工程矩阵](evals/ENGINEERING.zh-CN.md) · [开源实现来源](LocalCode/source/THIRD_PARTY_NOTICES.md)
 
 ## 架构与开发
 

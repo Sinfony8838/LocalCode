@@ -1,6 +1,13 @@
 # Changelog
 
-All notable changes to LocalCode are recorded here, compiled from the Git history and [docs/RELEASE_REVIEW.md](docs/RELEASE_REVIEW.md). Dates are Asia/Shanghai (UTC+8). Only versions that reached `main` are listed; intermediate candidate versions (for example 0.1.15–0.1.18 on the application-data isolation branch) are described in the release review. See [GitHub Releases](https://github.com/Sinfony8838/LocalCode/releases) for the separately published portable builds.
+This log tracks source changes. Dates use Asia/Shanghai (UTC+8). See the [release review](docs/RELEASE_REVIEW.md) for intermediate candidates and [GitHub Releases](https://github.com/Sinfony8838/LocalCode/releases) for separately published portable builds.
+
+## 0.2.17 — 2026-12-25
+
+- Fixed a bug that cancelled the main task when a read-only investigation hit its tool limit. The parent can continue within the remaining budget. In Auto and Ultra, missing external model usage data still stops further requests.
+- Added [investigation summaries](docs/PRODUCT_CASE.zh-CN.md) with counts by initiator, checks with verified citations and reasons for returning work to the parent. Tool calls and model request attempts are shown separately.
+- Added editable project examples that preserve existing drafts. Scheduling hints explain local serial execution and potential external model charges.
+- Added [offline run diagnostics](docs/RUN_HEALTH.zh-CN.md) and [six controlled regression cases](evals/RELIABILITY.zh-CN.md) covering the sixth tool call, rejection of a seventh call and missing usage in Auto and Ultra. The 0.2.16 live trial remains separate. No paid rerun was performed for this fix.
 
 ## 0.2.16 — 2026-12-24
 

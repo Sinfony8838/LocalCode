@@ -16,7 +16,8 @@ import { killSessionBackgroundProcesses } from '../core/process-manager.js';
 import { normalizeRelative, readWorkspaceText, walkWorkspaceFiles, workspacePathKey } from '../core/workspace.js';
 import { resolveResource, resourceWorkspace } from '../core/resources.js';
 import { createWorkspaceTools, EVALUATION_TOOLS, type WorkspaceToolContext, type ApprovalRequest } from './tools.js';
-import { DelegationController, MAX_EXPLORE_STEPS, resolveDelegationPolicy, type ChildRun } from './delegation.js';
+import { DelegationController, InvestigationLimit, MAX_EXPLORE_STEPS, resolveDelegationPolicy, type ChildRun } from './delegation.js';
+import { advanceInvestigation, emptyInvestigations } from '../shared/investigation-summary.js';
 import { forbidsDelegation, Investigations } from './investigations.js';
 import { DEFAULT_LOCALE, isAppLocale, translate, type AppLocale } from '../shared/i18n.js';
 import { createSkillTool, PET_SKILL_DISCOVERY } from './skills.js';
@@ -52,6 +53,7 @@ export interface EngineOptions {
   acquireRequest?: (request: RunRequest, signal: AbortSignal, child?: boolean) => Promise<RequestLease>;
 }
 interface ActiveRun {
+  investigations?: ReturnType<typeof emptyInvestigations>;
   request: RunRequest; controller: AbortController; session?: EngineSession;
   toolCalls: number; invalidCalls: number; invalidStreak: number; assistantSeq: number; messageId?: string;
   parentToolCalls: number; childToolCalls: number; outcome?: SafeToolTelemetry; rejectedTool?: boolean;
@@ -556,7 +558,7 @@ async function runExploreSubagent(
   const subTools = strictTools(createExploreSubagentTools({ ...context, workMode: 'plan', exploreCodebase: undefined,
     onToolOutcome: data => { childOutcome = data; },
     beforeTool: (name, args) => {
-      if (denied) throw new Error('只读探索已达到工具预算上限。');
+      if (denied) throw new InvestigationLimit();
       signal.throwIfAborted();
       context.beforeTool?.(name, args);
     },
@@ -590,6 +592,10 @@ async function runExploreSubagent(
   signal.addEventListener('abort', onAbort, { once: true });
   const unsubscribe = subSession.subscribe(event => {
     if (event.type === 'message_end' && event.message.role === 'assistant') {
+      // The tool request's usage was checked before tool_execution_start.
+      // Aborting the local SDK on a denied tool emits a second synthetic terminal
+      // message with zero tokens. There was no second provider request to settle.
+      if (denied && (event.message.stopReason === 'error' || event.message.stopReason === 'aborted')) return;
       telemetry('model_usage', { usage: event.message.usage, stopReason: event.message.stopReason });
       if (!signal.aborted && !hasReceipt(request, event.message.usage)) context.missingUsage?.();
       const text = resultText(event.message).trim();
@@ -620,6 +626,7 @@ async function runExploreSubagent(
     await subSession.prompt(`请在范围 "${scopeLabel}" 内调查并回答：${input.question}`, { expandPromptTemplates: false });
     await subSession.waitForIdle();
   } catch (error) {
+    if (denied && !signal.aborted && request.delegationPolicy === 'gated') throw new InvestigationLimit();
     if (parentSignal.aborted || request.delegationPolicy === 'gated') throw error;
     if (!findings.length && !finalText) {
       subError ||= error instanceof Error ? error.message : String(error);
@@ -633,6 +640,7 @@ async function runExploreSubagent(
   parentSignal.throwIfAborted();
   const key = cloudKey(request);
   if (request.delegationPolicy === 'gated') {
+    if (denied) throw new InvestigationLimit();
     if (subError) throw new Error('只读探索失败。');
     // Verify exactly the summary the parent will see, with no unverified snippet fallback.
     // Verify the exact excerpt that will be passed to the parent. Reserve
@@ -857,9 +865,19 @@ export class AgentEngine {
   }
 
   private log(run: ActiveRun, data: Record<string, unknown>): void {
-    if (!run.logFile) return;
     const event = projectEvent(data);
     if (!event) return;
+    if (event.type === 'run_start' && (run.request.agentMode === 'auto' || run.request.agentMode === 'ultra')) {
+      run.investigations = emptyInvestigations(run.request.provider.kind === 'ollama');
+      this.send(run, {type:'investigations', summary:run.investigations});
+    } else if (run.investigations) {
+      const summary = advanceInvestigation(run.investigations, event);
+      if (summary !== run.investigations) {
+        run.investigations = summary;
+        this.send(run,{type:'investigations', summary});
+      }
+    }
+    if (!run.logFile) return;
     try { appendFileSync(run.logFile, JSON.stringify(redactValue({ at: new Date().toISOString(), elapsedMs: Date.now() - run.startedAt, ...event }, run.redactionKey)) + '\n', 'utf8'); }
     catch { /* UI results remain available if the log disk becomes unavailable mid-run. */ }
   }

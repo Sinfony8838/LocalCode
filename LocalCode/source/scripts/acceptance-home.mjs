@@ -23,6 +23,9 @@ const disk = async () => JSON.parse(await fs.readFile(indexPath, 'utf8'));
 const state = () => page.evaluate(() => window.localcode.bootstrap());
 const home = () => page.locator('.activity-rail .rail-button').first();
 const input = () => page.getByRole('textbox', { name: '任务输入', exact: true });
+const example = () => page.getByRole('button', { name: '追踪入口调用', exact: true });
+const agentMode = () => page.getByRole('combobox', { name: 'Agent 调度', exact: true });
+const modeHint = () => page.locator('.agent-mode-picker > span').innerText();
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function poll(fn, label) {
   const until = Date.now() + 30000;
@@ -50,6 +53,45 @@ async function select(title) {
   await page.locator('.session-button').filter({ hasText: title }).click();
   await poll(() => page.locator('.session-row.active').count(), `selected ${title}`);
 }
+async function assertDraftProtected(text) {
+  assert.equal(await page.locator('.starter-card:disabled').count(), 3);
+  await example().evaluate(button => button.click());
+  assert.equal(await input().inputValue(), text);
+}
+async function checkProjectExamples() {
+  await example().waitFor();
+  assert.equal(await agentMode().inputValue(), 'auto');
+  assert.match(await modeHint(), /按需只读调查.*本地模型串行/);
+  await agentMode().selectOption('ultra');
+  assert.match(await modeHint(), /只读复核.*本地模型串行/);
+  assert.doesNotMatch(await modeHint(), /并行|费用/);
+  const approval = page.getByRole('button', { name: '审批模式', exact: true });
+  const approvalBefore = await approval.innerText();
+  await example().focus(); await page.keyboard.press('Enter');
+  const prompt = await input().inputValue();
+  assert.match(prompt, /项目入口.*相对路径与行号.*不要修改文件或运行命令/);
+  assert(await input().evaluate(el => document.activeElement === el));
+  assert.equal(await approval.innerText(), approvalBefore);
+  assert.equal(await agentMode().inputValue(), 'ultra');
+  await assertDraftProtected(prompt);
+  await input().fill('保留手写内容');
+  await assertDraftProtected('保留手写内容');
+  await input().fill('');
+  await agentMode().selectOption('auto');
+  await input().evaluate(el => {
+    const clipboardData = new DataTransfer();
+    clipboardData.items.add(new File(['example'], 'draft.txt', { type: 'text/plain' }));
+    el.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+  });
+  const remove = page.getByRole('button', { name: '移除附件 draft.txt', exact: true });
+  await remove.waitFor();
+  await assertDraftProtected('');
+  await remove.click();
+  assert(await example().isEnabled());
+  assert.equal((await disk()).sessions.length, 0);
+  assert.equal(fixture.requests.length, 0);
+  checks.push('project examples fill only empty drafts, preserve focus and approvals, guard text and attachments, and local checks are labelled serial');
+}
 try {
   await launch();
   await app.evaluate(({ dialog }, folder) => {
@@ -61,6 +103,7 @@ try {
   }, project);
   if (!expectBug) {
     await clickHome(3); await isHome();
+    assert.equal(await page.locator('.starter-card').count(), 0);
     assert.equal(await app.evaluate(() => globalThis.__homePickerCalls), 0);
     assert.equal((await state()).sessions.length, 0);
     checks.push('home without a project neither opens a picker nor creates a session');
@@ -74,6 +117,7 @@ try {
     await poll(async () => (await state()).sessions.length === 1, 'explicit new task'); first = (await state()).sessions[0];
   } else {
     const projectId = (await state()).projects[0].id;
+    await checkProjectExamples();
     await page.getByRole('button', { name: '新建任务', exact: true }).click();
     assert.equal((await state()).sessions.length, 0, 'New task is a draft until first send');
     first = await page.evaluate(id => window.localcode.createSession(id), projectId);
@@ -117,6 +161,18 @@ try {
     await page.reload(); await input().waitFor(); await clickHome();
     await page.getByRole('button', { name: '选择模型' }).click();
     await page.getByRole('option').filter({ hasText: 'mock' }).click();
+    assert.match(await modeHint(), /可能增加模型请求和费用/);
+    await page.getByRole('button', { name: '添加附件或模式', exact: true }).click();
+    await page.getByRole('menuitemcheckbox', { name: /^目标/ }).click();
+    await page.getByLabel('目标内容', { exact: true }).fill('保留待发送目标');
+    await page.getByRole('button', { name: '添加目标', exact: true }).click();
+    await assertDraftProtected('');
+    assert.equal(await page.getByRole('button', { name: '编辑待发送目标' }).getAttribute('title'), '保留待发送目标');
+    await page.getByRole('button', { name: '移除待发送目标' }).click();
+    assert(await example().isEnabled());
+    assert.equal(fixture.requests.length, 0);
+    assert.equal((await disk()).sessions.length, 1);
+    checks.push('cloud scheduling exposes extra requests and cost, draft goals cannot be overwritten');
     const replyGate = new Promise(resolve => { releaseReply = resolve; });
     fixture.queue.push({ gate: replyGate, text: '后台任务已完成，导航不会中断。' });
     await input().fill('从首页发送的后台任务');

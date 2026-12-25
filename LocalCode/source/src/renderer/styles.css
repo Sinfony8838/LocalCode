@@ -83,6 +83,18 @@ svg { flex-shrink: 0; }
 .run-summary { margin: 12px 0 16px; color: var(--muted); font-size: var(--text-body); line-height: var(--leading-label); }
 .run-timing { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: 16px 0; padding: 0 0 8px; border-bottom: 1px solid var(--border); color: var(--faint); font-size: var(--text-body); line-height: var(--leading-label); }
 .run-timing.failed { color: var(--danger); }
+.investigations, .investigating { font-size: var(--text-label); color: var(--muted); min-width: 0; }
+.investigations summary, .investigating { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 9px; }
+.investigating { margin: 10px 0; }
+.investigations summary { cursor: pointer; list-style: none; padding: 3px 7px; border-radius: 6px; color: var(--text); }
+.investigations summary:hover, .investigations[open] summary { background: var(--hover); }
+.run-timing:has(.investigations[open]) { align-items: baseline; }
+.investigations[open] summary { width: fit-content; max-width: 100%; }
+.investigations .verified { color: var(--added); }
+.investigations .returned { color: var(--warning); }
+.investigations[open] .indicator { transform: rotate(180deg); }
+.investigation-info { border-left: 2px solid var(--border-strong); margin: 8px 0 2px 13px; padding-left: 12px; }
+.investigation-info p { margin: 2px 0; overflow-wrap: anywhere; }
 .run-summary > .run-timing { margin: 0; padding: 8px 0 0; border-top: 1px solid var(--border); border-bottom: 0; }
 .run-summary > .run-timing + .run-changes-card { margin-top: 12px; }
 .run-timing + .assistant-message { margin-top: 0; }

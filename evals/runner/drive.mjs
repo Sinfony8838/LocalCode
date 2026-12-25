@@ -32,7 +32,7 @@ export function finalize(report, grade) {
 const liveScheduler = new RequestScheduler();
 
 export async function drive({ trialDir, projectPath, policy, prompt, send, timeout = 360000,
-  agentMode, serial = false, offline = false }) {
+  agentMode, serial = false, offline = false, paired = false }) {
   if (agentMode !== undefined && !['auto', 'ultra', 'off'].includes(agentMode)) throw Error('Invalid agent mode');
   const dynamic = agentMode === 'auto' || agentMode === 'ultra';
   if (!['solo', 'native', 'gated'].includes(policy) || (dynamic && policy !== 'gated') ||
@@ -59,13 +59,13 @@ export async function drive({ trialDir, projectPath, policy, prompt, send, timeo
     inFlight += delta;
     scheduling.peakInFlight = Math.max(inFlight, scheduling.peakInFlight);
   }
-  const ledger = new Budget(path.join(trialDir, 'requests.json'));
+  const ledger = new Budget(path.join(trialDir, 'requests.json'), paired ? UNIT : undefined);
   const dataDir = path.join(trialDir, 'data');
   await mkdir(path.join(dataDir, 'logs'), { recursive: true });
   const runId = randomUUID();
   const sessionId = randomUUID();
   const gateway = await openGateway(ledger, send, [projectPath, trialDir], {
-    requireUsage: dynamic,
+    requireUsage: dynamic || paired, verifyModel: paired,
     observeRequest() {
       changeActive(1);
       return () => changeActive(-1);

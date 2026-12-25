@@ -17,7 +17,9 @@ export function cost(input, output, cached = 0) {
 }
 
 export class Budget {
-  constructor(file) {
+  constructor(file, limit = LIMIT) {
+    if (!Number.isSafeInteger(limit) || limit <= 0 || limit > LIMIT) throw Error('Invalid trial limit');
+    this.limit = limit;
     this.file = file;
     this.rows = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : [];
     if (!Array.isArray(this.rows) || this.rows.some(r => !Number.isSafeInteger(r.reserved) ||
@@ -32,13 +34,13 @@ export class Budget {
   // One owner process per trial, synchronous durable reservation before any I/O.
   reserve(promptBound, maxOutput) {
     const reserved = cost(promptBound, maxOutput);
-    if (!promptBound || !maxOutput || maxOutput > MAX_OUTPUT || this.committed + reserved > LIMIT) return null;
+    if (!promptBound || !maxOutput || maxOutput > MAX_OUTPUT || this.committed + reserved > this.limit) return null;
     const id = randomUUID();
     this.rows.push({ id, reserved, promptBound, maxOutput, charged: null });
     this.save();
     return id;
   }
-  settle(id, usage) {
+  settle(id, usage, snapshot) {
     const row = this.rows.find(r => r.id === id);
     if (!row || row.charged !== null || !usage || !usage.prompt_tokens) return false;
     const input = usage.prompt_tokens, output = usage.completion_tokens;
@@ -47,6 +49,7 @@ export class Budget {
       throw Error('Inconsistent cache counts');
     const charged = cost(input, output, cached);
     Object.assign(row, { input, output, cached, charged });
+    if (snapshot) Object.assign(row, {snapshot, settledAt:new Date().toISOString()});
     this.save();
     if (input > row.promptBound || output > row.maxOutput) throw Error('Provider exceeded reservation');
     return true;

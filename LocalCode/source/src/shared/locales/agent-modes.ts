@@ -2,8 +2,54 @@ export const agentModeTranslations: Record<string, readonly [string, string, str
   "Agent 调度": ["Agent scheduling", "エージェントの割り当て", "에이전트 스케줄링"],
   "Auto（High）": ["Auto (High)", "Auto（High）", "Auto (High)"],
   "仅使用主 Agent": ["Main agent only", "メインエージェントのみ", "기본 에이전트만 사용"],
-  "按需调查，可能增加模型请求": ["Investigates as needed. May send extra model requests.", "必要に応じて調査します。モデルへのリクエストが増える場合があります。", "필요시 조사합니다. 모델 요청이 늘어날 수 있습니다."],
-  "优先并行调查和复核，可能增加模型请求": ["Prioritizes parallel investigation and review. May send extra model requests.", "並行調査と再確認を優先します。モデルへのリクエストが増える場合があります。", "병렬 조사와 검토를 우선합니다. 모델 요청이 늘어날 수 있습니다."],
+  "按需只读调查，本地模型串行处理请求": [
+    "Read-only checks as needed. Local model requests run one at a time.",
+    "必要に応じて読み取り専用で調査します。ローカルモデルはリクエストを順に処理します。",
+    "필요할 때 읽기 전용으로 조사합니다. 로컬 모델은 요청을 한 번에 하나씩 처리합니다."
+  ],
+  "优先只读复核，本地模型串行处理请求": [
+    "Prioritizes read-only review. Local model requests run one at a time.",
+    "読み取り専用の再確認を優先します。ローカルモデルはリクエストを順に処理します。",
+    "읽기 전용 검토를 우선합니다. 로컬 모델은 요청을 한 번에 하나씩 처리합니다."
+  ],
+  "按需只读调查，可能增加模型请求和费用": [
+    "Read-only checks as needed. May send extra model requests and increase costs.",
+    "必要に応じて読み取り専用で調査します。モデルへのリクエストや費用が増える場合があります。",
+    "필요할 때 읽기 전용으로 조사합니다. 모델 요청과 비용이 늘어날 수 있습니다."
+  ],
+  "优先并行只读复核，可能增加模型请求和费用": [
+    "Prioritizes parallel read-only review. May send extra model requests and increase costs.",
+    "読み取り専用での並行調査を優先します。モデルへのリクエストや費用が増える場合があります。",
+    "병렬 읽기 전용 검토를 우선합니다. 모델 요청과 비용이 늘어날 수 있습니다."
+  ],
+  "选择示例填入草稿，编辑后再发送。": [
+    "Choose an example to edit before sending.",
+    "例を選ぶと下書きに入ります。編集してから送信できます。",
+    "예시를 선택해 초안에 넣고 편집한 후 보내세요."
+  ],
+  "示例仅在草稿为空时可用。": [
+    "Examples are available when the draft is empty.",
+    "下書きが空のときに例を選べます。",
+    "초안이 비어 있을 때만 예시를 선택할 수 있습니다."
+  ],
+  "追踪入口调用": ["Trace a call", "呼び出しをたどる", "호출 추적"],
+  "查找测试用例": ["Find a test", "テストを探す", "테스트 찾기"],
+  "检查边界条件": ["Check an edge case", "境界条件を調べる", "경계 조건 확인"],
+  "从项目入口追踪一次函数调用，给出调用处和定义处的相对路径与行号。无法确认时说明原因。不要修改文件或运行命令。": [
+    "Trace a function call from the project entry point. Give the relative paths and line numbers of the call and the definition. Explain any uncertainty. Do not edit files or run commands.",
+    "プロジェクトのエントリーポイントから関数呼び出しを一つたどり、呼び出し元と定義の相対パスと行番号を示してください。確認できない場合は理由を説明してください。ファイルの変更やコマンドの実行はしないでください。",
+    "프로젝트 진입점에서 함수 호출 하나를 추적해 호출부와 정의의 상대 경로와 줄 번호를 알려 주세요. 확인할 수 없다면 이유를 설명해 주세요. 파일을 수정하거나 명령을 실행하지 마세요."
+  ],
+  "找出一条测试，说明它验证了什么，给出断言和对应实现的相对路径与行号。找不到时说明查过的范围。不要修改文件或运行命令。": [
+    "Find a test and explain what it checks. Give the relative paths and line numbers of the assertion and the corresponding implementation. If you cannot find one, describe where you looked. Do not edit files or run commands.",
+    "テストを一つ探し、何を検証するのか説明してください。アサーションと対応する実装の相対パスと行番号を示してください。見つからなければ調べた範囲を教えてください。ファイルの変更やコマンドの実行はしないでください。",
+    "테스트 하나를 찾아 무엇을 검증하는지 설명해 주세요. 검증문과 해당 구현의 상대 경로와 줄 번호를 알려 주세요. 찾지 못했다면 어디를 살펴봤는지 설명해 주세요. 파일을 수정하거나 명령을 실행하지 마세요."
+  ],
+  "检查一处边界条件，给出示例输入、预期行为和代码依据，附相对路径与行号。标出尚未验证的推断。不要修改文件或运行命令。": [
+    "Review an edge case. Give an example input, expected behavior and supporting code with the relative path and line number. Flag any unverified assumptions. Do not edit files or run commands.",
+    "境界条件を一つ調べ、入力例、期待される動作、根拠となるコードを相対パスと行番号付きで示してください。未検証の推測は明記してください。ファイルの変更やコマンドの実行はしないでください。",
+    "경계 조건 하나를 점검해 예시 입력, 예상 동작과 근거 코드를 상대 경로와 줄 번호와 함께 알려 주세요. 검증하지 않은 추론은 따로 표시해 주세요. 파일을 수정하거나 명령을 실행하지 마세요."
+  ],
   "子 Agent 工具调用 {count} 次": ["Subagent tool calls: {count}", "サブエージェントのツール呼び出し {count} 回", "하위 에이전트 도구 호출 {count}회"],
   "续做沿用调度档位 {mode}": ["Resuming keeps the {mode} scheduling mode.", "再開時は割り当て設定 {mode} を引き継ぎます。", "재개 시 {mode} 스케줄링 모드를 유지합니다."],
   "请求批准": [

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempDisposable } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
-import { Budget, MODEL, cost } from '../runner/budget.mjs';
+import { Budget, MODEL, MODEL_SNAPSHOT, UNIT, cost } from '../runner/budget.mjs';
 import { openGateway, preflight, deepseekRequest } from '../runner/gateway.mjs';
 import { run } from '../isolate/index.mjs';
 import { prepareTask } from '../tasks/index.mjs';
@@ -49,6 +49,34 @@ async function broker(t, send, options) {
   });
   return {post, ledger, gw};
 }
+test('a one-yuan ledger reserves concurrent siblings before I/O and holds missing receipts', async t => {
+  const file = path.join(await temp(t),'requests.json');
+  const ledger = new Budget(file, UNIT);
+  const first = ledger.reserve(250000, 4096);
+  assert.ok(first);
+  assert.equal(ledger.reserve(250000, 4096), null);
+  assert.equal(ledger.settle(first, null), false);
+  assert.equal(new Budget(file, UNIT).reserve(250000,4096), null);
+  assert.equal(ledger.settle(first, {prompt_tokens:30, completion_tokens:10},MODEL_SNAPSHOT),true);
+  assert.ok(ledger.reserve(250000,4096));
+  assert.throws(()=>new Budget(file, UNIT*3));
+});
+test('paired receipts bind the reported model, stop on drift and never pass through unknown provider strings', async t => {
+  let calls=0;
+  const {post,ledger,gw}=await broker(t,async body=>{
+    assert.equal(JSON.parse(body).parallel_tool_calls,false);
+    const model=++calls===1?MODEL_SNAPSHOT:'unexpected-name';
+    const frame={model,usage:{prompt_tokens:500,completion_tokens:100}};
+    return new Response('data: '+JSON.stringify(frame)+'\n\ndata: [DONE]\n\n');
+  },{verifyModel:true, requireUsage:true});
+  await (await post()).text();
+  assert.equal(ledger.rows[0].snapshot,MODEL_SNAPSHOT);
+  await (await post()).text();
+  assert.equal(ledger.rows[1].snapshot,'unknown');
+  assert.equal(gw.state.stop,'provider_changed');
+  assert.equal((await post()).status,403);
+  assert.equal(calls,2);
+});
 test('retry, cache-aware settlement, usage-less and length-limited responses share the ledger', async t => {
   let attempts = 0;
   const {post,ledger,gw} = await broker(t, async body => {

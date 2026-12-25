@@ -2,23 +2,23 @@
 
 # LocalCode
 
-**Source 0.2.16** adds a per-conversation Agent mode. New project chats start in Auto (High). Pick Off for one agent or Ultra for deeper checks. Read-only investigations can add model requests. Older chats without a saved mode open in Off. [Usage guide](LocalCode/source/docs/AGENT_MODES.md) · [Changelog](CHANGELOG.md) · [Implementation provenance](LocalCode/source/THIRD_PARTY_NOTICES.md)
-
-The [scripted demo](evals/DISPATCH.zh-CN.md) checks system-initiated dispatch, concurrent requests, source citations and patch grading. The [12-task matrix](evals/ENGINEERING.zh-CN.md) preserves the original controls. The first live pilot saw zero delegation requests in four eligible attempts. A benefit from dynamic delegation remains unverified. [Evidence and trade-offs](docs/AGENT_INTERVIEW.zh-CN.md)
-
 **English** | [简体中文](README.zh-CN.md)
 
-A local-first coding desktop for Windows: Electron + React + TypeScript, a separate agent worker for each conversation, and Ollama inference on your own computer. Read and edit project files, review changes, approve terminal commands, and resume saved conversations in Simplified Chinese, English, Japanese, or Korean. Optional external providers support OpenAI Chat Completions, Responses, and Anthropic Messages.
+LocalCode is a coding assistant for Windows. Trace a function call, check cited lines, approve terminal commands and review file changes. Run a model locally with Ollama or connect OpenAI Chat Completions, Responses or Anthropic Messages. Each conversation has its own worker.
 
-This repository contains the application architecture, source, tests, dependency lockfile, and bootstrap scripts.
+**Try the 0.2.17 source.** Extract the current source ZIP and run `Setup.cmd`. Choose option 2 for a cloud API or an existing Ollama service. Open a project and choose **Trace a call**. This fills an empty draft for you to edit before sending. For enforced read-only access, select **Plan**.
 
-Settings → Desktop companion now includes a preview and custom pet library. The bundled `create-desktop-pet` skill lets a project task use the selected chat model to coordinate creation, call a separate image API, validate and preview an atlas, then import it as a companion. Public builds do not include third-party character art. See [custom desktop pets](docs/CUSTOM_PETS.md).
+| Your decision | What to expect |
+| --- | --- |
+| Use a single agent | Pick **Off**. Older chats without a saved mode start here. |
+| Investigate a change across files | **Auto (High)**, the default for new project chats, can start read-only checks. **Ultra** prioritizes independent review. Ollama processes requests serially. External models can run checks in parallel and may incur extra charges. |
+| Decide whether to continue | At the investigation tool limit, work returns to the main task. Expand the summary to check the reason and citation status. In Auto or Ultra, missing external model usage data stops further requests for review. |
 
-Tasks can start without a project folder. Choose a workspace above the composer when needed, or move an existing projectless task into a project while keeping its conversation. Projects support pinning and collapsible task groups; sidebar preferences persist. From a task's menu you can **archive** it (it moves to a collapsible **Archived** section and can be restored; an active goal is paused) or **delete** it after confirmation, which also removes its change snapshots, agent transcript and attachment copies. Both actions are disabled while the task is running. File names open inline, and copy is available once per final answer. See [tasks and projects](docs/TASKS_AND_PROJECTS.md).
+The **0.2.16 trial** ran five configurations on each of two DeepSeek Flash tasks. Two patches passed, five failed checks and three runs stopped without a patch. The model requested no investigations. The system started four, all cancelled, with zero request overlap. The 0.2.17 fix passed six scripted checks. There was no paid rerun, so the impact on speed and accuracy remains unknown.
 
-Conversation text uses the system sans-serif font, with a 14 px default size, 24 px line height, and 12 px paragraph spacing. Font size remains adjustable in Settings → Appearance. Stop status and elapsed time share one line; completed runs show elapsed time before the final reply. File cards show three files initially and expand to reveal the rest. Routine coverage notes are hidden, while actual statistics errors remain visible.
+[Product case](docs/PRODUCT_CASE.zh-CN.md) · [Reproduce the failure and fix](evals/RELIABILITY.zh-CN.md) · [Diagnose a run](docs/RUN_HEALTH.zh-CN.md) · [Engineering walkthrough](docs/AGENT_INTERVIEW.zh-CN.md) · [Changelog](CHANGELOG.md)
 
-> **Windows download:** [LocalCode 0.2.12 — Windows x64 portable ZIP](https://github.com/Sinfony8838/LocalCode/releases/tag/v0.2.12). Verify `SHA256SUMS.txt`, extract the complete folder, then run `Start.cmd`. Existing installations should be backed up and updates extracted into a new folder; see below.
+> **Historical Windows build** · [v0.2.12 portable ZIP](https://github.com/Sinfony8838/LocalCode/releases/tag/v0.2.12) predates the investigation controls above. Verify `SHA256SUMS.txt`, extract the full folder and run `Start.cmd`. Back up existing installations before updating.
 
 ## Interface and reply language
 
@@ -45,7 +45,7 @@ Use **Windows 11 x64** (Windows 10 22H2 x64 is an upstream-compatible target, un
 | What you downloaded | How to recognize it | First step |
 | --- | --- | --- |
 | **Source ZIP** from GitHub **Code → Download ZIP** (or an automatically generated “Source code” archive) | Contains `LocalCode/source/package.json`; no packaged desktop | Run `Setup.cmd`; choose **2 — Desktop only** for a cloud API or an existing Ollama service |
-| **Windows x64 portable ZIP** from a GitHub Release | `LocalCode-0.2.12-windows-x64.zip` contains `READ-ME-FIRST.txt` and `LocalCode/app/current.txt` | Extract the complete folder, then run `Start.cmd`; an Actions artifact has an extra outer ZIP layer |
+| **Historical Windows x64 portable ZIP** from GitHub Releases | `LocalCode-0.2.12-windows-x64.zip` contains `READ-ME-FIRST.txt` and `LocalCode/app/current.txt` | Extract the complete folder and run `Start.cmd`. An Actions artifact has an extra outer ZIP layer. |
 
 If no successful, unexpired artifact is listed, there is no portable download for that run. Renaming a source ZIP or copying a launcher will not make it runnable.
 
@@ -61,7 +61,7 @@ If no successful, unexpired artifact is listed, there is no portable download fo
 
 Opening LocalCode does not install your project's language runtimes or build tools. A Python, Node.js or other project may have its own prerequisites even though the desktop itself does not need them installed globally.
 
-### Prebuilt portable desktop: extract and open
+### Historical portable desktop 0.2.12
 
 Download **`LocalCode-0.2.12-windows-x64.zip`** and **`SHA256SUMS.txt`** from the [GitHub Release](https://github.com/Sinfony8838/LocalCode/releases/tag/v0.2.12). No GitHub sign-in is needed for public release assets. Check the ZIP with `Get-FileHash -Algorithm SHA256`, extract the complete application folder and run `Start.cmd`. The Source code ZIP requires building and is a different download. Actions artifacts remain temporary validation builds; they require sign-in and contain an inner application ZIP.
 
@@ -177,6 +177,16 @@ Windows and GPU requirements are based on [Ollama's Windows documentation](https
 - HTML previews run interactive local scripts with project-relative assets in an isolated frame. Network requests and access to the agent are blocked. File statistics use bounded project snapshots, so coverage limits and concurrent external edits are shown explicitly.
 
 See [turn summaries and previews](docs/TURN_SUMMARIES_AND_PREVIEWS.md) for usage, scope, and validation commands.
+
+## Tasks, appearance and desktop companions
+
+Tasks can start without a project folder. Choose a workspace above the composer when needed, or move an existing projectless task into a project while keeping its conversation. Projects support pinning and collapsible task groups; sidebar preferences persist. From a task's menu you can **archive** it (it moves to a collapsible **Archived** section and can be restored; an active goal is paused) or **delete** it after confirmation, which also removes its change snapshots, agent transcript and attachment copies. Both actions are disabled while the task is running. File names open inline, and copy is available once per final answer. See [tasks and projects](docs/TASKS_AND_PROJECTS.md).
+
+Conversation text uses the system sans-serif font, with a 14 px default size, 24 px line height, and 12 px paragraph spacing. Font size remains adjustable in Settings → Appearance. Stop status and elapsed time share one line; completed runs show elapsed time before the final reply. File cards show three files initially and expand to reveal the rest. Routine coverage notes are hidden, while actual statistics errors remain visible.
+
+Settings → Desktop companion now includes a preview and custom pet library. The bundled `create-desktop-pet` skill lets a project task use the selected chat model to coordinate creation, call a separate image API, validate and preview an atlas, then import it as a companion. Public builds do not include third-party character art. See [custom desktop pets](docs/CUSTOM_PETS.md).
+
+[Agent modes](LocalCode/source/docs/AGENT_MODES.md) · [Scripted dispatch demo](evals/DISPATCH.zh-CN.md) · [12-task matrix](evals/ENGINEERING.zh-CN.md) · [Implementation provenance](LocalCode/source/THIRD_PARTY_NOTICES.md)
 
 ## Architecture
 

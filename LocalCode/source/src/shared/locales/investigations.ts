@@ -1,0 +1,16 @@
+export const investigationTranslations: Record<string, readonly [string, string, string]> = {
+  '正在进行 {count} 项只读调查': ['Read-only checks in progress: {count}', '読み取り専用の調査を {count} 件実行中', '읽기 전용 조사 {count}건 진행 중'],
+  '本轮未启动子 Agent': ['No subagents started', 'サブエージェントの起動なし', '하위 에이전트 실행 없음'],
+  '只读调查 {count} 项': ['Read-only checks: {count}', '読み取り専用の調査 {count} 件', '읽기 전용 조사 {count}건'],
+  '引用核验通过 {count} 项': ['Checks with verified citations: {count}', '引用確認済み {count} 件', '인용 확인 완료 {count}건'],
+  '交回主任务 {count} 项': ['Returned to main agent: {count}', 'メインに引き継ぎ {count} 件', '기본 에이전트에 반환 {count}건'],
+  '取消 {count} 项': ['Cancelled: {count}', 'キャンセル {count} 件', '취소 {count}건'],
+  '结果未知 {count} 项': ['Outcome unknown: {count}', '結果不明 {count} 件', '결과 미확인 {count}건'],
+  '系统发起 {system} 项，模型发起 {model} 项': ['Started by system: {system} · by model: {model}', 'システムが開始 {system} 件、モデルが開始 {model} 件', '시스템 시작 {system}건, 모델 시작 {model}건'],
+  '子模型请求尝试 {count} 次（含重试）': ['Subagent request attempts including retries: {count}', '子モデルへのリクエスト試行 {count} 回（再試行を含む）', '하위 모델 요청 시도 {count}회(재시도 포함)'],
+  '{count} 项达到子工具上限，已交回主任务核对。': ['Checks returned to the main agent at the tool limit: {count}.', 'ツール上限のためメインに引き継いだ調査は {count} 件です。', '도구 한도에 도달해 기본 에이전트에 반환한 조사 {count}건.'],
+  '{count} 项调查超时，未采用超时结果。': ['Timed-out checks discarded: {count}.', '時間切れで破棄した調査は {count} 件です。', '시간 초과로 제외한 조사 {count}건.'],
+  '{count} 项缺少可核实的引用，已舍弃结论。': ['Findings discarded for missing or invalid citations: {count}.', '引用を確認できず破棄した結論は {count} 件です。', '인용 근거가 부족해 제외한 결론 {count}건.'],
+  '{count} 项调查出错，未采用其结论。': ['Failed checks discarded: {count}.', 'エラーで破棄した調査は {count} 件です。', '오류로 제외한 조사 {count}건.'],
+  '已核对引用行与文件内容。仍需验证代码行为。': ['Cited lines match the files. Code behavior still needs testing.', '引用行はファイルと一致しました。動作確認は別途必要です。', '인용한 줄이 파일과 일치합니다. 코드 동작은 별도 확인이 필요합니다.'],
+};

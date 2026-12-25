@@ -6,6 +6,9 @@ import type { RunRequest } from '../shared/contracts.js';
 type Policy = NonNullable<RunRequest['delegationPolicy']>;
 export type Exploration = { question: string; scopePath?: string };
 export const MAX_EXPLORE_STEPS = 6;
+export class InvestigationLimit extends Error {
+  constructor() { super('只读探索已达到工具预算上限。'); }
+}
 const PARENT_RESERVE = 2; // one edit and one verification, after the exploration tool itself
 const scopeKey = (scope = '') => workspacePathKey(normalizeRelative(scope, true));
 
@@ -137,10 +140,13 @@ export class DelegationController {
         reason: verified ? 'verified' : 'invalid_citation', ...counts });
       return verified ? summary : fallback;
     } catch (error) {
-      const cancelled = parentSignal.aborted;
-      const reason = cancelled ? 'cancelled' : signal.aborted ? 'timeout' : 'child_error';
+      // Autonomous investigations also have a shared deadline upstream of this controller.
+      const cancelled = parentSignal.aborted && parentSignal.reason?.name !== 'TimeoutError';
+      const reason = cancelled ? 'cancelled' : signal.aborted ? 'timeout'
+        : error instanceof InvestigationLimit ? 'tool_budget' : 'child_error';
       log('delegation_end', { status: cancelled ? 'cancelled' : policy === 'native' ? 'failed' : 'fallback', reason });
       if (cancelled || policy === 'native') throw error;
+      if (reason === 'tool_budget') return '只读调查已达工具上限，未返回核实结果。请主任务在剩余预算内自行核对。';
       return fallback;
     }
   }

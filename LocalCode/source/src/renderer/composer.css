@@ -7,6 +7,11 @@
 .codex-composer .composer-submit { margin-left: auto; }
 .agent-mode-picker { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; padding: 4px 5px 0; color: var(--muted); font-size: var(--text-label); }
 .agent-mode-picker label { display: inline-flex; align-items: center; gap: 6px; }
+.agent-mode-picker > span { flex: 1 1 16rem; min-width: 0; line-height: 1.45; overflow-wrap: anywhere; }
+.starter-grid > .starter-card { min-width: 0; }
+.starter-grid > .starter-card > span { white-space: normal; overflow-wrap: anywhere; line-height: 1.45; }
+.starter-grid > .starter-card > svg { flex-shrink: 0; }
+.starter-grid > .starter-card:disabled { border-color: var(--border); background: transparent; transform: none; opacity: .62; }
 .agent-mode-picker select { border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); padding: 3px 5px; }
 .agent-mode-picker select:hover:not(:disabled) { background: var(--hover); cursor: pointer; }
 .codex-composer .composer-add { width: 33px; height: 33px; color: var(--text); }

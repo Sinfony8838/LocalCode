@@ -1,5 +1,7 @@
 # 主模型没有申请委派时，系统会启动调查吗？
 
+**可以。** 下面的离线演示让两路调查同时工作，并核对它们交付的引用。0.2.16 的真实试跑也观察到了系统主动派发，但两路调查并未产生重叠请求。想了解调查超额后主任务为何曾被取消，见 [0.2.17 故障复现与回归](RELIABILITY.zh-CN.md)。
+
 在 [ledger-03](tasks/ledger.mjs) 中，外部导出要隐藏机构名和内部标签。[演示脚本](runner/dispatch-demo.mjs)让主 Agent 只读入口 `index.js`，不调用 `explore_codebase`。入口展示导出顺序，两个具体规则还要到下游模块核对。通过这一刻的请求、工具事件和回执，可以分别检验系统是否启动了子任务、引用是否到达主 Agent，以及请求是否真的重叠。
 
 ## 复现
@@ -18,7 +20,7 @@ node --test ../../evals/tests/dispatch-demo.test.mjs
 2. 比较旧 C 与串行 Auto（High）。只在真正收到子请求时，模拟服务才根据子问题选择读取 `lib/presentation.js` 或 `lib/labels.js`。只有工具回执包含正确的原始源码行，服务才会引用 `lib/presentation.js:3` 或 `lib/labels.js:1`。引擎再次核查文件与行，主 Agent 写入前应已看到两条引用。
 3. 比较串行和并行 Auto（High）。两者共用一组子问题、输入和回复，区别在于请求调度器能否同时放行两路同任务的只读子请求。Ultra 的两路子提示另含独立核查要求。该脚本给它相同证据，无法证明它能发现更多遗漏。
 
-## 一次离线验收
+## 0.2.16 开发期间的离线验收
 
 2026-12-24，Windows，worker SHA-256 为 `4962e3104443bac29593261a7ee6ad3e744a7f5d7085f403e233870d6d369103`。这是开发期间的一次本地构建。每次子请求固定模拟 250 毫秒的服务时间，离线请求间隔设为 0 毫秒。
 
@@ -39,4 +41,10 @@ node --test ../../evals/tests/dispatch-demo.test.mjs
 - `queuedMs` 累加每次请求等待放行的时间。`overlapMs` 只统计网关同时服务至少两条真实模拟请求的时段。`durationMs` 包括启动 worker、工具执行和调度，不含外部补丁判分。此次 Auto 请求有重叠，但整轮耗时只相差 64 毫秒。单次运行受主机负载影响，无法推断日用版提速。
 - `failures` 保留模式、调用、证据、并发、回执或补丁不符合预期的项目。缺失回执、重复目标、未核实引用、未交付给主 Agent 的证据、串行出现重叠或并行没有重叠都会导致验收失败。
 
-本演示使用已公开的开发题、相同工具预算与脚本回复。Auto 和 High 共用一个档位，串行只用于隔离并发因素。原 [45 格工程矩阵](ENGINEERING.zh-CN.md)、[同轮故障对照](RECOVERY.zh-CN.md)、[重启续做验收](../LocalCode/source/scripts/acceptance-recovery.mjs) 各自单列。尚未开展这两档的真实模型实验。
+本演示使用已公开的开发题、相同工具预算与脚本回复。Auto 和 High 共用一个档位，串行只用于隔离并发因素。原 [45 格工程矩阵](ENGINEERING.zh-CN.md)、[同轮故障对照](RECOVERY.zh-CN.md)、[重启续做验收](../LocalCode/source/scripts/acceptance-recovery.mjs) 各自单列。
+
+## 真实试跑与修复验证
+
+0.2.16 在两道验证题上分别运行单 Agent、仅审核模型申请、Auto 串行、Auto 和 Ultra。DeepSeek Flash 共 10 次尝试，2 份补丁通过，5 份未达标，3 次中止且没有补丁。主模型没有申请委派，系统发起的 4 项调查全部取消，上游请求重叠为零。上表中的重叠毫秒数只属于模拟服务。
+
+0.2.17 用 6 个模拟场景验证调查额度和用量回执的不同处理方式，未追加付费试跑。单次任务可按[排障指南](../docs/RUN_HEALTH.zh-CN.md)检查主任务状态与子任务处理结果。如何向用户呈现这些信号，见[产品案例](../docs/PRODUCT_CASE.zh-CN.md)。
