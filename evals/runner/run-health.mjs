@@ -77,7 +77,7 @@ function analyze(rows) {
       pending.delete(id);
       if (e.status === 'completed') {
         if (e.reason === 'verified') {
-          check(e.citationCount > 0 && e.citationCount === e.verifiedCount);
+          check(first.delegationPolicy === 'gated' && e.citationCount > 0 && e.citationCount === e.verifiedCount);
           children.verified++;
         } else {
           check(e.reason === 'unchecked' && first.delegationPolicy === 'native');
@@ -112,7 +112,10 @@ function analyze(rows) {
       methods.delete(e.toolId);
       if (e.isError) tools.errors++;
     }
-    if (e.type === 'tool_rejected' && e.actor === 'child' && e.code === 'budget_exhausted') tools.childRejected++;
+    if (e.type === 'tool_rejected' && e.actor === 'child') {
+      check(pending.has(id));
+      if (e.code === 'budget_exhausted') tools.childRejected++;
+    }
     if (e.type === 'tool_limit' || (e.type === 'tool_rejected' && e.actor === 'parent' &&
         e.code === 'budget_exhausted')) flags.add('parent_budget');
     if (e.type === 'invalid_limit') flags.add('invalid_arguments');
