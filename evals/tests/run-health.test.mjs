@@ -101,6 +101,20 @@ test('rejects corrupt or merged logs, contradictory counters and invented verifi
   }
 });
 
+test('rejects delegation evidence that cannot belong to the recorded run',()=>{
+  const verified = {...end,status:'completed',reason:'verified',citationCount:1,verifiedCount:1};
+  const native = {...start,delegationPolicy:'native',agentMode:undefined,evaluation:false};
+  const solo = {...start,delegationPolicy:'solo',agentMode:undefined};
+  for (const text of [
+    log(native,begin,verified,settle),
+    log(solo,reject,settle),
+    log(start,begin,verified,reject,settle),
+    log(start,begin,{...reject,delegationId:'d2'},verified,settle),
+  ]) assert.deepEqual(diagnose(text).findings,['invalid_log']);
+  assert.deepEqual(check(begin,reject,{...end,status:'fallback',reason:'tool_budget'},settle).findings,
+    ['tool_budget','completed']);
+});
+
 test('one bounded local JSONL only, no private input in human, JSON or error output',async t=>{
   const secret = 'private-canary';
   const temp = await mkdtempDisposable(join(await realpath(tmpdir()),secret));
