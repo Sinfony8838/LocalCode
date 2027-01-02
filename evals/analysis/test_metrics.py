@@ -74,6 +74,43 @@ class MetricsTest(unittest.TestCase):
             settled.update(toolCalls=0, parentToolCalls=0)
             self.assertTrue(details(result, Path(name))["traceComplete"])
 
+    def test_out_of_order_trace_does_not_count_as_complete(self):
+        start = dict(type="run_start")
+        caps = dict(type="capabilities", canDelegate=False)
+        tool = dict(type="tool_start", toolId="p1", toolName="search", actor="parent", elapsedMs=2)
+        end = dict(type="tool_end", toolId="p1", toolName="search", actor="parent",
+                   elapsedMs=3, isError=False)
+        settled = dict(type="run_settled", toolCalls=1, parentToolCalls=1, childToolCalls=0)
+        outcome = dict(type="outcome", stage="task", code="task_failed")
+        result = dict(status="completed", policy="solo", grade=dict(passed=False))
+        with TemporaryDirectory() as name:
+            root = Path(name)
+            valid = [start, caps, tool, end, settled, outcome]
+            self.assertTrue(details(dict(result, trace=valid), root)["traceComplete"])
+            child = dict(tool, toolId="d1.t1", actor="child")
+            child_end = dict(end, toolId="d1.t1", actor="child")
+            concurrent = [start, dict(caps, canDelegate=True), tool, child, end, child_end,
+                          dict(settled, toolCalls=2, childToolCalls=1), outcome]
+            self.assertTrue(details(dict(result, policy="gated", trace=concurrent), root)["traceComplete"])
+            legacy = [event for event in valid if event["type"] != "capabilities"]
+            self.assertTrue(details(dict(result, trace=legacy), root, legacy=True)["traceComplete"])
+            self.assertFalse(details(dict(result, trace=legacy), root)["traceComplete"])
+            for label, trace in {
+                "late-start": [caps, start, tool, end, settled, outcome],
+                "end-before-start": [start, caps, end, tool, settled, outcome],
+                "early-settlement": [start, caps, tool, settled, end, outcome],
+                "interleaved-outcome": [start, caps, tool, outcome, end, settled],
+                "post-settlement-event": [start, caps, tool, end, settled,
+                                          dict(type="request_retry"), outcome],
+            }.items():
+                with self.subTest(label=label):
+                    row = details(dict(result, trace=trace), root)
+                    self.assertFalse(row["traceComplete"])
+                    a = record("A", "failed", **row)
+                    self.assertEqual(group([a], "scripted", 1)["completeTasksAtK"], 0)
+                    self.assertEqual(paired([a, record("B", "passed"), record("C", "passed")])
+                                     ["AB"]["comparable"], 0)
+
     def test_distinct_k_estimands(self):
         self.assertEqual(reliability(2,1,2), (0,1))
         self.assertIsNone(reliability(1,1,2))
