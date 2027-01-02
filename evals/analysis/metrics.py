@@ -62,7 +62,25 @@ def details(result, directory, *, legacy=False):
     totals = {"toolCalls": len(starts), **{
         actor + "ToolCalls": sum(e["actor"] == actor for e in starts.values())
         for actor in ("parent", "child")}}
-    complete = ((legacy or len(caps) == 1) and sum(e["type"] == "run_start" for e in trace) == 1 and
+    # The runner appends outcome records after the engine trace. The engine
+    # must start first, settle last, and finish each tool after its own start.
+    # Allow interleaved/concurrent tools, but never treat a reordered log as
+    # complete merely because its independent counters still agree.
+    engine = [e for e in trace if e["type"] != "outcome"]
+    end_of_engine = len(engine)
+    ordered = (bool(engine) and engine[0]["type"] == "run_start" and
+               engine[-1]["type"] == "run_settled" and
+               all(e["type"] != "outcome" for e in trace[:end_of_engine]))
+    active = set()
+    for e in engine:
+        if e["type"] == "tool_start":
+            active.add(e["toolId"])
+        elif e["type"] == "tool_end":
+            if e["toolId"] not in active:
+                ordered = False
+            else:
+                active.remove(e["toolId"])
+    complete = (ordered and (legacy or len(caps) == 1) and sum(e["type"] == "run_start" for e in trace) == 1 and
                 len(settled) == 1 and len(ends) == len(starts) and
                 all(settled[0].get(k) == v for k, v in totals.items()))
     if result["status"] == "transport" and not events["transport"]:
